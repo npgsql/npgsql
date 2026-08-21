@@ -2,9 +2,11 @@ using Npgsql;
 using Npgsql.Tests;
 using NUnit.Framework;
 using System;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using DotNet.Testcontainers.Images;
+using Npgsql.Tests.Support;
 using Testcontainers.PostgreSql;
 
 [SetUpFixture]
@@ -41,8 +43,16 @@ public class AssemblySetUp
             // Connection to the default connection string failed, use Docker to run PostgreSQL
             _postgreSqlContainer = new PostgreSqlBuilder(ContainerImage).Build();
             await _postgreSqlContainer.StartAsync();
+            await _postgreSqlContainer.EnableSslAsync();
 
-            TestUtil.ConnectionString = _postgreSqlContainer.GetConnectionString();
+            var csb = new NpgsqlConnectionStringBuilder(_postgreSqlContainer.GetConnectionString());
+            if (IPAddress.TryParse(csb.Host, out var ip) && (ip.Equals(IPAddress.Loopback) || ip.Equals(IPAddress.IPv6Loopback)))
+            {
+                // Required for Connect_with_verify_and_ca_cert(VerifyFull) in order to prevent SSL host mismatch error
+                csb.Host = "localhost";
+            }
+
+            TestUtil.ConnectionString = csb.ToString();
             CheckConnection();
         }
     }
