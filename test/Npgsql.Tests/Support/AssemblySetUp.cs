@@ -43,7 +43,7 @@ public class AssemblySetUp
             // Connection to the default connection string failed, use Docker to run PostgreSQL
             _postgreSqlContainer = new PostgreSqlBuilder(ContainerImage).Build();
             await _postgreSqlContainer.StartAsync();
-            await _postgreSqlContainer.EnableSslAsync();
+            await _postgreSqlContainer.ConfigureAsync();
 
             var csb = new NpgsqlConnectionStringBuilder(_postgreSqlContainer.GetConnectionString());
             if (IPAddress.TryParse(csb.Host, out var ip) && (ip.Equals(IPAddress.Loopback) || ip.Equals(IPAddress.IPv6Loopback)))
