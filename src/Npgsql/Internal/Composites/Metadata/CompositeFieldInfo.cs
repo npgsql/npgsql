@@ -206,8 +206,9 @@ abstract class CompositeFieldInfo
     public abstract int? ConstructorParameterIndex { get; }
     public abstract bool IsDbNullable { get; }
 
-    public abstract void ReadDbNull(CompositeBuilder builder);
-    public abstract ValueTask Read(bool async, PgConverter converter, CompositeBuilder builder, PgReader reader, CancellationToken cancellationToken = default);
+    // builder is either a CompositeBuilder or, when the composite has no constructor parameters, the (boxed) instance itself.
+    public abstract void ReadDbNull(object builder);
+    public abstract ValueTask Read(bool async, PgConverter converter, object builder, PgReader reader, CancellationToken cancellationToken = default);
     public abstract bool IsDbNull(PgConverter converter, object instance, object? writeState);
     public abstract Size? IsDbNullOrBind(PgConverter converter, object instance, in BindContext context, ref object? writeState);
     public abstract ValueTask Write(bool async, PgConverter converter, PgWriter writer, object instance, CancellationToken cancellationToken);
@@ -261,18 +262,26 @@ sealed class CompositeFieldInfo<T> : CompositeFieldInfo
         _setter(instance, ((Util.StrongBox<T>)value).TypedValue!);
     }
 
-    public override void ReadDbNull(CompositeBuilder builder)
+    public override void ReadDbNull(object builder)
     {
         if (default(T) != null)
             ThrowHelper.ThrowInvalidCastException($"Type {typeof(T).FullName} does not have null as a possible value.");
 
-        builder.AddValue((T?)default);
+        AddValue(builder, default!);
+    }
+
+    void AddValue(object builder, T value)
+    {
+        if (builder is CompositeBuilder compositeBuilder)
+            compositeBuilder.AddValue(value);
+        else
+            Set(builder, value);
     }
 
     protected override PgConcreteTypeInfo MakeConcreteForValue(object instance, out object? writeState)
         => PgTypeInfo.MakeConcreteForValue(_getter(instance), out writeState);
 
-    public override ValueTask Read(bool async, PgConverter converter, CompositeBuilder builder, PgReader reader, CancellationToken cancellationToken = default)
+    public override ValueTask Read(bool async, PgConverter converter, object builder, PgReader reader, CancellationToken cancellationToken = default)
     {
         if (async)
         {
@@ -280,16 +289,16 @@ sealed class CompositeFieldInfo<T> : CompositeFieldInfo
             if (!task.IsCompletedSuccessfully)
                 return Core(builder, task);
 
-            builder.AddValue(task.Result);
+            AddValue(builder, task.Result);
         }
         else
-            builder.AddValue(converter.Read<T>(reader));
+            AddValue(builder, converter.Read<T>(reader));
         return new();
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        async ValueTask Core(CompositeBuilder builder, ValueTask<T> task)
+        async ValueTask Core(object builder, ValueTask<T> task)
         {
-            builder.AddValue(await task.ConfigureAwait(false));
+            AddValue(builder, await task.ConfigureAwait(false));
         }
     }
 
