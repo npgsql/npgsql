@@ -164,6 +164,15 @@ class SqlQueryParserTests
         Assert.That(results[1].FinalCommandText, Is.EqualTo("SELECT 1"));
     }
 
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/4445")]
+    public void Semicolon_in_begin_atomic()
+    {
+        var results = ParseCommand("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END; SELECT 1");
+        Assert.That(results, Has.Count.EqualTo(2));
+        Assert.That(results[0].FinalCommandText, Is.EqualTo("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END"));
+        Assert.That(results[1].FinalCommandText, Is.EqualTo("SELECT 1"));
+    }
+
     [Test]
     public void Reduce_number_of_statements()
     {
