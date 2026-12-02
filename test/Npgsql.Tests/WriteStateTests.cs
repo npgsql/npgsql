@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Data;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -215,6 +216,88 @@ public class WriteStateTests : TestBase
         BindAndWriteToMemory(param, options);
 
         Assert.That(tracker.Disposed, Is.True, "provider-produced write state was not disposed after normal execution");
+    }
+
+    [TestCase("SELECT @p, :p", 1)]
+    [TestCase("SELECT @p; SELECT @p", 2)]
+    public async Task Repeated_named_parameter_gets_fresh_write_state(string sql, int expectedWrites)
+    {
+        var tracker = new DisposalCountTracker();
+        var builder = CreateDataSourceBuilder();
+        builder.AddTypeInfoResolverFactory(new ThrowingDisposalResolverFactory(tracker));
+        await using var dataSource = builder.Build();
+        await using var conn = await dataSource.OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("p", NpgsqlDbType.Integer, 42);
+
+        await cmd.ExecuteNonQueryAsync();
+
+        var states = tracker.Snapshot();
+        Assert.That(states, Has.Count.EqualTo(expectedWrites));
+        foreach (var state in states)
+        {
+            Assert.That(state.WriteCount, Is.EqualTo(1));
+            Assert.That(state.DisposeCount, Is.EqualTo(1));
+        }
+    }
+
+    [TestCase("SELECT @p, @p", 1)]
+    [TestCase("SELECT @p; SELECT @p", 2)]
+    public async Task Stateless_provider_resolves_and_binds_once_per_statement(string sql, int statementCount)
+    {
+        var tracker = new WriteStateTracker();
+        var builder = CreateDataSourceBuilder();
+        builder.AddTypeInfoResolverFactory(new WriteStateTrackingResolverFactory(false, tracker,
+            produceProviderState: false));
+        await using var dataSource = builder.Build();
+        await using var conn = await dataSource.OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.Add(new NpgsqlParameter<int>("p", NpgsqlDbType.Integer) { TypedValue = 42 });
+
+        await cmd.ExecuteNonQueryAsync();
+
+        Assert.That(tracker.ResolutionCount, Is.EqualTo(statementCount));
+        Assert.That(tracker.BindCount, Is.EqualTo(statementCount));
+    }
+
+    [TestCase(1, true, ConnectionState.Open)]
+    [TestCase(2, true, ConnectionState.Broken)]
+    [TestCase(2, false, ConnectionState.Broken)]
+    public async Task Bind_failure_disposes_write_state(int failOnBind, bool produceWriteState, ConnectionState expectedState)
+    {
+        var binds = 0;
+        var tracker = new DisposalCountTracker();
+        var builder = CreateDataSourceBuilder();
+        builder.AddTypeInfoResolverFactory(new ThrowingDisposalResolverFactory(produceWriteState ? tracker : null, throwInBindValueAt: _ => ++binds == failOnBind));
+        await using var dataSource = builder.Build();
+        await using var conn = await dataSource.OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand("SELECT @p; SELECT @p", conn);
+        cmd.Parameters.AddWithValue("p", NpgsqlDbType.Integer, 42);
+
+        await Assert.ThrowsAsync<InvalidCastException>(async () => await cmd.ExecuteNonQueryAsync());
+
+        var states = tracker.Snapshot();
+        Assert.That(states, Has.Count.EqualTo(produceWriteState ? failOnBind : 0));
+        foreach (var state in states)
+            Assert.That(state.DisposeCount, Is.EqualTo(1));
+
+        Assert.That(conn.FullState, Is.EqualTo(expectedState));
+        if (expectedState == ConnectionState.Open)
+            Assert.That(await conn.ExecuteScalarAsync("SELECT 1"), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task WriteBind_validation_failure_before_first_write_leaves_connector_usable()
+    {
+        await using var conn = await OpenConnectionAsync();
+        var connector = conn.Connector!;
+        var parameter = new NpgsqlParameter("p", NpgsqlDbType.Integer);
+        parameter.ResolveTypeInfo(connector.SerializerOptions, connector.DbTypeResolver);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => connector.WriteBind(
+            [parameter], string.Empty, [], false, null, async: true));
+
+        Assert.That(await conn.ExecuteScalarAsync("SELECT 1"), Is.EqualTo(1));
     }
 
     [Test]
@@ -464,6 +547,8 @@ public class WriteStateTests : TestBase
 
     sealed class WriteStateTracker
     {
+        public int BindCount;
+        public int ResolutionCount;
         public bool IsDbNullWriteStateReceived;
         public bool WriteWriteStateReceived;
     }
@@ -471,6 +556,7 @@ public class WriteStateTests : TestBase
     sealed class DisposalCountState : IDisposable
     {
         public int DisposeCount;
+        public int WriteCount;
         public void Dispose() => Interlocked.Increment(ref DisposeCount);
     }
 
@@ -520,7 +606,12 @@ public class WriteStateTests : TestBase
         }
 
         public override int Read(PgReader reader) => reader.ReadInt32();
-        public override void Write(PgWriter writer, int value) => writer.WriteInt32(value);
+        public override void Write(PgWriter writer, int value)
+        {
+            if (writer.Current.WriteState is DisposalCountState state)
+                state.WriteCount++;
+            writer.WriteInt32(value);
+        }
 
         protected override Size BindValue(in BindContext context, int value, ref object? writeState)
         {
@@ -533,11 +624,11 @@ public class WriteStateTests : TestBase
     sealed class ThrowingDisposalProvider : PgConcreteTypeInfoProvider<int>
     {
         readonly PgSerializerOptions _options;
-        readonly DisposalCountTracker _tracker;
+        readonly DisposalCountTracker? _tracker;
         readonly PgConverter<int> _converter;
         PgConcreteTypeInfo? _info;
 
-        public ThrowingDisposalProvider(PgSerializerOptions options, DisposalCountTracker tracker, PgConverter<int> converter)
+        public ThrowingDisposalProvider(PgSerializerOptions options, DisposalCountTracker? tracker, PgConverter<int> converter)
         {
             _options = options;
             _tracker = tracker;
@@ -551,18 +642,18 @@ public class WriteStateTests : TestBase
 
         protected override PgConcreteTypeInfo GetForValueCore(in ProviderValueContext context, int value, ref object? writeState)
         {
-            writeState = _tracker.NewState();
+            writeState = _tracker?.NewState();
             return GetOrCreate();
         }
     }
 
     sealed class ThrowingDisposalResolverFactory : PgTypeInfoResolverFactory
     {
-        readonly DisposalCountTracker _tracker;
+        readonly DisposalCountTracker? _tracker;
         readonly Func<int, bool>? _throwInBindValueAt;
         readonly Func<int, bool>? _throwInIsDbNullValueAt;
 
-        public ThrowingDisposalResolverFactory(DisposalCountTracker tracker,
+        public ThrowingDisposalResolverFactory(DisposalCountTracker? tracker,
             Func<int, bool>? throwInBindValueAt = null, Func<int, bool>? throwInIsDbNullValueAt = null)
         {
             _tracker = tracker;
@@ -573,7 +664,7 @@ public class WriteStateTests : TestBase
         public override IPgTypeInfoResolver CreateResolver() => new Resolver(_tracker, _throwInBindValueAt, _throwInIsDbNullValueAt);
         public override IPgTypeInfoResolver CreateArrayResolver() => new ArrayResolver();
 
-        sealed class Resolver(DisposalCountTracker tracker, Func<int, bool>? throwInBindValueAt, Func<int, bool>? throwInIsDbNullValueAt) : IPgTypeInfoResolver
+        sealed class Resolver(DisposalCountTracker? tracker, Func<int, bool>? throwInBindValueAt, Func<int, bool>? throwInIsDbNullValueAt) : IPgTypeInfoResolver
         {
             public PgTypeInfo? GetTypeInfo(Type? type, DataTypeName? dataTypeName, PgSerializerOptions options)
             {
@@ -706,6 +797,7 @@ public class WriteStateTests : TestBase
 
         protected override Size BindValue(in BindContext context, int value, ref object? writeState)
         {
+            _tracker.BindCount++;
             // Range/Multirange call the subtype converter directly with a fresh null writeState, so for those tests the
             // subtype must produce state from BindValue. For the array tests the provider has already populated non-null
             // state and the ??= is a no-op, preserving existing behavior.
@@ -726,6 +818,7 @@ public class WriteStateTests : TestBase
 
         protected override PgConcreteTypeInfo GetForValueCore(in ProviderValueContext context, int value, ref object? writeState)
         {
+            tracker.ResolutionCount++;
             if (produceProviderState)
                 writeState = "provider-state";
             return GetOrCreate();

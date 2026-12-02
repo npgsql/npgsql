@@ -175,95 +175,99 @@ partial class NpgsqlConnector
             asciiName.Length + sizeof(byte) +     // Statement name plus null terminator
             sizeof(ushort);                       // Number of parameter format codes that follow
 
-        var writeBuffer = WriteBuffer;
-        var formatCodesSum = 0;
-        var paramsLength = 0;
-        for (var paramIndex = 0; paramIndex < parameters.Count; paramIndex++)
+        var breakOnError = false;
+        try
         {
-            var param = parameters[paramIndex];
-            param.Bind(out var format, out var size);
-            paramsLength += size.Value > 0 ? size.Value : 0;
-            formatCodesSum += format.ToFormatCode();
-        }
-
-        var formatCodeListLength = formatCodesSum == 0 ? 0 : formatCodesSum == parameters.Count ? 1 : parameters.Count;
-
-        var messageLength = headerLength         +
-                            sizeof(short) * formatCodeListLength +                  // List of format codes
-                            sizeof(short)                        +                  // Number of parameters
-                            sizeof(int) * parameters.Count  +                       // Parameter lengths
-                            paramsLength                         +                  // Parameter values
-                            sizeof(short)                        +                  // Number of result format codes
-                            sizeof(short) * (unknownResultTypeList?.Length ?? 1);   // Result format codes
-
-        WriteBuffer.StartMessage(messageLength);
-        if (WriteBuffer.WriteSpaceLeft < headerLength)
-        {
-            Debug.Assert(WriteBuffer.Size >= headerLength, "Write buffer too small for Bind header");
-            await Flush(async, cancellationToken).ConfigureAwait(false);
-        }
-
-        WriteBuffer.WriteByte(FrontendMessageCode.Bind);
-        WriteBuffer.WriteInt32(messageLength - 1);
-        Debug.Assert(portal == string.Empty);
-        writeBuffer.WriteByte(0);  // Portal is always empty
-
-        writeBuffer.WriteNullTerminatedString(asciiName);
-        writeBuffer.WriteInt16((short)formatCodeListLength);
-
-        // 0 length implicitly means all-text, 1 means all-binary, >1 means mix-and-match
-        if (formatCodeListLength == 1)
-        {
-            if (writeBuffer.WriteSpaceLeft < sizeof(short))
-                await Flush(async, cancellationToken).ConfigureAwait(false);
-            writeBuffer.WriteInt16(DataFormat.Binary.ToFormatCode());
-        }
-        else if (formatCodeListLength > 1)
-        {
+            var writeBuffer = WriteBuffer;
+            var formatCodesSum = 0;
+            var paramsLength = 0;
             for (var paramIndex = 0; paramIndex < parameters.Count; paramIndex++)
+            {
+                var param = parameters[paramIndex];
+                // A rebind follows a previous write, which may already have reached the server.
+                breakOnError = param.WasWritten;
+                param.Bind(out var format, out var size);
+                paramsLength += size.Value > 0 ? size.Value : 0;
+                formatCodesSum += format.ToFormatCode();
+            }
+
+            var formatCodeListLength = formatCodesSum == 0 ? 0 : formatCodesSum == parameters.Count ? 1 : parameters.Count;
+
+            var messageLength = headerLength         +
+                                sizeof(short) * formatCodeListLength +                  // List of format codes
+                                sizeof(short)                        +                  // Number of parameters
+                                sizeof(int) * parameters.Count  +                       // Parameter lengths
+                                paramsLength                         +                  // Parameter values
+                                sizeof(short)                        +                  // Number of result format codes
+                                sizeof(short) * (unknownResultTypeList?.Length ?? 1);   // Result format codes
+
+            breakOnError = true;
+            WriteBuffer.StartMessage(messageLength);
+            if (WriteBuffer.WriteSpaceLeft < headerLength)
+            {
+                Debug.Assert(WriteBuffer.Size >= headerLength, "Write buffer too small for Bind header");
+                await Flush(async, cancellationToken).ConfigureAwait(false);
+            }
+
+            WriteBuffer.WriteByte(FrontendMessageCode.Bind);
+            WriteBuffer.WriteInt32(messageLength - 1);
+            Debug.Assert(portal == string.Empty);
+            writeBuffer.WriteByte(0);  // Portal is always empty
+
+            writeBuffer.WriteNullTerminatedString(asciiName);
+            writeBuffer.WriteInt16((short)formatCodeListLength);
+
+            // 0 length implicitly means all-text, 1 means all-binary, >1 means mix-and-match
+            if (formatCodeListLength == 1)
             {
                 if (writeBuffer.WriteSpaceLeft < sizeof(short))
                     await Flush(async, cancellationToken).ConfigureAwait(false);
-                writeBuffer.WriteInt16(parameters[paramIndex].Format.ToFormatCode());
+                writeBuffer.WriteInt16(DataFormat.Binary.ToFormatCode());
             }
-        }
-
-        if (writeBuffer.WriteSpaceLeft < sizeof(ushort))
-            await Flush(async, cancellationToken).ConfigureAwait(false);
-
-        writeBuffer.WriteUInt16((ushort)parameters.Count);
-        if (parameters.Count > 0)
-        {
-            var writer = writeBuffer.GetWriter(DatabaseInfo, async ? FlushMode.NonBlocking : FlushMode.Blocking);
-            try
+            else if (formatCodeListLength > 1)
             {
+                for (var paramIndex = 0; paramIndex < parameters.Count; paramIndex++)
+                {
+                    if (writeBuffer.WriteSpaceLeft < sizeof(short))
+                        await Flush(async, cancellationToken).ConfigureAwait(false);
+                    writeBuffer.WriteInt16(parameters[paramIndex].Format.ToFormatCode());
+                }
+            }
+
+            if (writeBuffer.WriteSpaceLeft < sizeof(ushort))
+                await Flush(async, cancellationToken).ConfigureAwait(false);
+
+            writeBuffer.WriteUInt16((ushort)parameters.Count);
+            if (parameters.Count > 0)
+            {
+                var writer = writeBuffer.GetWriter(DatabaseInfo, async ? FlushMode.NonBlocking : FlushMode.Blocking);
                 for (var paramIndex = 0; paramIndex < parameters.Count; paramIndex++)
                 {
                     var param = parameters[paramIndex];
                     await param.Write(async, writer, cancellationToken).ConfigureAwait(false);
                 }
             }
-            catch(Exception ex)
+
+            if (unknownResultTypeList != null)
             {
-                Break(ex);
-                throw;
+                if (writeBuffer.WriteSpaceLeft < 2 + unknownResultTypeList.Length * 2)
+                    await Flush(async, cancellationToken).ConfigureAwait(false);
+                writeBuffer.WriteInt16((short)unknownResultTypeList.Length);
+                foreach (var t in unknownResultTypeList)
+                    writeBuffer.WriteInt16((short)(t ? 0 : 1));
+            }
+            else
+            {
+                if (writeBuffer.WriteSpaceLeft < 4)
+                    await Flush(async, cancellationToken).ConfigureAwait(false);
+                writeBuffer.WriteInt16(1);
+                writeBuffer.WriteInt16((short)(allResultTypesAreUnknown ? 0 : 1));
             }
         }
-
-        if (unknownResultTypeList != null)
+        catch (Exception ex) when (breakOnError)
         {
-            if (writeBuffer.WriteSpaceLeft < 2 + unknownResultTypeList.Length * 2)
-                await Flush(async, cancellationToken).ConfigureAwait(false);
-            writeBuffer.WriteInt16((short)unknownResultTypeList.Length);
-            foreach (var t in unknownResultTypeList)
-                writeBuffer.WriteInt16((short)(t ? 0 : 1));
-        }
-        else
-        {
-            if (writeBuffer.WriteSpaceLeft < 4)
-                await Flush(async, cancellationToken).ConfigureAwait(false);
-            writeBuffer.WriteInt16(1);
-            writeBuffer.WriteInt16((short)(allResultTypesAreUnknown ? 0 : 1));
+            Break(ex);
+            throw;
         }
     }
 
