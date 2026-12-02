@@ -132,6 +132,46 @@ static partial class LogMessages
         Message = "End user action")]
     internal static partial void EndUserAction(ILogger logger, int ConnectorId);
 
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Rolling back transaction")]
+    internal static partial void RollingBackTransaction(ILogger logger, int ConnectorId);
+
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Exception caught while attempting to cancel command")]
+    internal static partial void ExceptionWhenCancellingCommand(ILogger logger, int ConnectorId, Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Error while cancelling COPY on connector close")]
+    internal static partial void ErrorWhenCancellingCopyOnClose(ILogger logger, int ConnectorId, Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Error while disposing cancelled COPY on connector close")]
+    internal static partial void ErrorWhenDisposingCancelledCopyOnClose(ILogger logger, int ConnectorId, Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Exception while closing connector")]
+    internal static partial void ExceptionWhileClosingConnector(ILogger logger, int ConnectorId, Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Trace,
+        Message = "Cleaning up connector")]
+    internal static partial void CleaningUpConnector(ILogger logger, int ConnectorId);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Further exception while breaking connector on keepalive failure")]
+    internal static partial void FurtherExceptionBreakingConnectorOnKeepaliveFailure(ILogger logger, int ConnectorId, Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Exception caught while sending the request")]
+    internal static partial void ExceptionWhenSendingRequest(ILogger logger, int ConnectorId, Exception exception);
+
     #endregion Connection
 
     #region Command
