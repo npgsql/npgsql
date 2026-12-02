@@ -78,6 +78,30 @@ public class CommandTests : TestBase
     }
 
     [Test]
+    [IssueLink("https://github.com/npgsql/npgsql/issues/6785")]
+    public async Task Multiple_statements_share_late_bound_array([Values(false, true)] bool prepare)
+    {
+        await using var conn = await OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand("SELECT @ids; SELECT @ids", conn);
+        object[] ids = [1, DBNull.Value, 3];
+        cmd.Parameters.AddWithValue("ids", NpgsqlDbType.Array | NpgsqlDbType.Integer, ids);
+        if (prepare)
+            await cmd.PrepareAsync();
+
+        foreach (int? middle in new int?[] { null, 2 })
+        {
+            ids[1] = (object?)middle ?? DBNull.Value;
+            await using var reader = await cmd.ExecuteReaderAsync();
+            for (var statement = 0; statement < 2; statement++)
+            {
+                Assert.That(await reader.ReadAsync(), Is.True);
+                Assert.That(reader.GetFieldValue<int?[]>(0), Is.EqualTo(new int?[] { 1, middle, 3 }));
+                Assert.That(await reader.NextResultAsync(), Is.EqualTo(statement == 0));
+            }
+        }
+    }
+
+    [Test]
     public async Task SingleRow_legacy_batching([Values(PrepareOrNot.NotPrepared, PrepareOrNot.Prepared)] PrepareOrNot prepare)
     {
         using var conn = await OpenConnectionAsync();

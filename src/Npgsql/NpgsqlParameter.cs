@@ -48,10 +48,18 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
 
     internal PgTypeId PgTypeId => ConcreteTypeInfo?.PgTypeId ?? default;
 
-    internal DataFormat Format => _isBound ? _binding.DataFormat : DataFormat.Binary;
+    internal DataFormat Format => _bindingState == BindingState.Bound ? _binding.DataFormat : DataFormat.Binary;
     object? _providerWriteState;
     private protected PgValueBinding _binding;
-    private protected bool _isBound;
+    BindingState _bindingState;
+    internal bool WasWritten => _bindingState == BindingState.Written;
+
+    enum BindingState : byte
+    {
+        Unbound,
+        Bound,
+        Written
+    }
 
     #endregion
 
@@ -591,7 +599,7 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
 
     internal void SetResolutionInfo(PgTypeInfo typeInfo, PgConcreteTypeInfo concreteTypeInfo)
     {
-        if (_isBound)
+        if (_bindingState != BindingState.Unbound)
             DisposeBindingState();
 
         // Dispose any provider-produced _providerWriteState against its current ConcreteTypeInfo before
@@ -612,6 +620,9 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
     /// disposed immediately because no Bind call will follow to take ownership of it.
     internal void ResolveTypeInfo(PgSerializerOptions options, IDbTypeResolver? dbTypeResolver, bool willBind = true)
     {
+        if (WasWritten)
+            _bindingState = BindingState.Unbound;
+
         var typeInfo = TypeInfo;
         var staticValueType = StaticValueType;
         var previouslyResolved = ReferenceEquals(typeInfo?.Options, options);
@@ -706,7 +717,7 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
                 var context = new ProviderValueContext { NestedObjectDbNullHandling = ParameterDbNullHandling };
                 concrete = staticValueType == typeof(object)
                     ? typeInfo.MakeConcreteForValueAsObject(context, Value is DBNull ? null : Value, out providerWriteState)
-                    : MakeConcreteForTypedValue(typeInfo, out providerWriteState);
+                    : MakeConcreteForTypedValue(typeInfo, context, out providerWriteState);
             }
             catch (Exception ex)
             {
@@ -748,28 +759,21 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
         if (TypeInfo is null || ConcreteTypeInfo is null)
             ThrowHelper.ThrowInvalidOperationException($"Missing type info, {nameof(ResolveTypeInfo)} needs to be called before {nameof(Bind)}.");
 
-        // Invalidate a cached binding whose format no longer matches what the caller requires —
-        // the type info may still support the required format, just not the format the cached
-        // binding chose. Re-running Bind with the new preference can produce a satisfying binding.
-        if (_isBound && requiredFormat is not null && _binding.DataFormat != requiredFormat.GetValueOrDefault())
-        {
+        var changeFormat = _bindingState == BindingState.Bound && requiredFormat is not null && _binding.DataFormat != requiredFormat.GetValueOrDefault();
+        if (changeFormat)
             DisposeBindingState();
-            // First Bind consumed _providerWriteState into _binding. Re-resolve so the rebuild has
-            // the state late-bound paths (LateBindingConverter.BindValue) require — without this the
-            // re-bind would hit "Invalid state" before the format-mismatch error could surface.
-            // Typed-concrete paths re-resolve to default state, harmless.
-            if (TypeInfo is not null && _providerWriteState is null)
-            {
-                var resolveContext = new ProviderValueContext { NestedObjectDbNullHandling = ParameterDbNullHandling };
-                _ = StaticValueType == typeof(object)
-                    ? TypeInfo.MakeConcreteForValueAsObject(resolveContext, Value is DBNull ? null : Value, out _providerWriteState)
-                    : MakeConcreteForTypedValue(TypeInfo, out _providerWriteState);
-            }
-        }
 
-        // Idempotent — validation pass and WriteBind both call this; first wins.
-        if (!_isBound)
+        if (_bindingState != BindingState.Bound)
         {
+            if (TypeInfo is PgProviderTypeInfo provider && (WasWritten || changeFormat))
+            {
+                // Parse (or preparation) has already fixed the wire type for this parameter.
+                var context = new ProviderValueContext { ExpectedPgTypeId = PgTypeId, NestedObjectDbNullHandling = ParameterDbNullHandling };
+                ConcreteTypeInfo = StaticValueType == typeof(object)
+                    ? provider.MakeConcreteForValueAsObject(context, Value is DBNull ? null : Value, out _providerWriteState)
+                    : MakeConcreteForTypedValue(provider, context, out _providerWriteState);
+            }
+
             var concrete = ConcreteTypeInfo!;
             var staticValueType = StaticValueType;
 
@@ -814,7 +818,7 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
                     _binding = concrete.BindParameterValueAsNestedObject(Value, pws, ParameterDbNullHandling, requiredFormat);
                 else
                     _binding = BindTypedValue(concrete, pws, requiredFormat);
-                _isBound = true;
+                _bindingState = BindingState.Bound;
 
                 if (requiredFormat is not null && _binding.DataFormat != requiredFormat.GetValueOrDefault())
                     ThrowHelper.ThrowNotSupportedException($"Parameter '{ParameterName}' must be written in {requiredFormat} format, but does not support this format.");
@@ -901,7 +905,7 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
 
     internal async ValueTask Write(bool async, PgWriter writer, CancellationToken cancellationToken)
     {
-        if (!_isBound || ConcreteTypeInfo is not { } concrete)
+        if (_bindingState != BindingState.Bound || ConcreteTypeInfo is not { } concrete)
         {
             ThrowHelper.ThrowInvalidOperationException("Missing type info or binding info.");
             return;
@@ -950,11 +954,13 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
         {
             DisposeBindingState();
         }
+
+        _bindingState = BindingState.Written;
     }
 
     // Typed dispatch hooks for NpgsqlParameter<T>. Only invoked when StaticValueType != typeof(object) —
     // the StaticValueType gate at the call site keeps the non-generic and T=object paths inline.
-    private protected virtual PgConcreteTypeInfo MakeConcreteForTypedValue(PgTypeInfo typeInfo, out object? providerWriteState)
+    private protected virtual PgConcreteTypeInfo MakeConcreteForTypedValue(PgTypeInfo typeInfo, in ProviderValueContext context, out object? providerWriteState)
         => throw new NotSupportedException();
 
     private protected virtual PgValueBinding BindTypedValue(PgConcreteTypeInfo concrete, object? providerWriteState, DataFormat? formatPreference)
@@ -1016,7 +1022,7 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
             Exception? disposalException = null;
 
             // Dispose write state first as it may hold a reference to _subStream.
-            if (_isBound && _binding.WriteState is { } writeState)
+            if (_bindingState == BindingState.Bound && _binding.WriteState is { } writeState)
             {
                 Debug.Assert(ConcreteTypeInfo is not null);
                 try
@@ -1048,13 +1054,10 @@ public class NpgsqlParameter : DbParameter, IDbDataParameter, ICloneable
         }
         finally
         {
-            // The binding's value-type fields stay stale after _isBound=false but are never read
-            // because all read sites gate on _isBound first. Reset to default to release the
-            // WriteState ref slot for GC.
             _useSubStream = false;
             _subStream = null;
             _binding = default;
-            _isBound = false;
+            _bindingState = BindingState.Unbound;
         }
     }
 

@@ -148,6 +148,10 @@ await cmd.ExecuteNonQueryAsync();
 
 Rather than matching placeholders to parameters by their position, Npgsql matches these parameter by name. This can be useful when porting database code from other databases, where named placeholders are used. However, since this placeholder style isn't natively supported by PostgreSQL, Npgsql must parse your SQL and rewrite it to use positional placeholders under the hood; this rewriting has a performance price, and some forms of SQL may not be parsed correctly. It's recommended to use positional placeholders whenever possible.
 
+If a parameter value can only be consumed once, you can still reference it several times within one SQL statement. If several statements in the same command need that data, use a value that can be read repeatedly or give each statement its own parameter and value.
+
+For example, to use the same stream contents in two statements, buffer the bytes in a `byte[]` and reference `@p` in both statements. Alternatively, use two named parameters, each with a separate stream over the same data.
+
 For more information, see [this blog post](https://www.roji.org/parameters-batching-and-sql-rewriting).
 
 ### Parameter types

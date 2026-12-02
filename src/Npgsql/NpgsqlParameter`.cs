@@ -78,11 +78,8 @@ public sealed class NpgsqlParameter<T> : NpgsqlParameter
 
     #endregion Constructors
 
-    private protected override PgConcreteTypeInfo MakeConcreteForTypedValue(PgTypeInfo typeInfo, out object? providerWriteState)
-        => typeInfo.MakeConcreteForValue(
-            new() { NestedObjectDbNullHandling = ParameterDbNullHandling },
-            TypedValue,
-            out providerWriteState);
+    private protected override PgConcreteTypeInfo MakeConcreteForTypedValue(PgTypeInfo typeInfo, in ProviderValueContext context, out object? providerWriteState)
+        => typeInfo.MakeConcreteForValue(context, TypedValue, out providerWriteState);
 
     private protected override PgValueBinding BindTypedValue(PgConcreteTypeInfo concrete, object? providerWriteState, DataFormat? formatPreference)
         => concrete.BindParameterValue(TypedValue, providerWriteState, ParameterDbNullHandling, formatPreference);
