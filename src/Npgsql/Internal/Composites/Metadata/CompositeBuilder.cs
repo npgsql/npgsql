@@ -48,7 +48,7 @@ abstract class CompositeBuilder(StrongBox[] tempBoxes, IReadOnlyList<CompositeFi
     }
 }
 
-sealed class CompositeBuilder<T>(CompositeInfo<T> compositeInfo) : CompositeBuilder(compositeInfo.CreateTempBoxes(), compositeInfo.Fields), IDisposable
+sealed class CompositeBuilder<T>(CompositeInfo<T> compositeInfo) : CompositeBuilder(compositeInfo.CreateTempBoxes(), compositeInfo.Fields)
 {
     T _instance = default!;
 
@@ -98,6 +98,4 @@ sealed class CompositeBuilder<T>(CompositeInfo<T> compositeInfo) : CompositeBuil
         foreach (var box in _tempBoxes)
             box.Clear();
     }
-
-    public void Dispose() { }
 }

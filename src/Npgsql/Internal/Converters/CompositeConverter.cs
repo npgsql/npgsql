@@ -81,8 +81,10 @@ sealed class CompositeConverter<T> : PgStreamingConverter<T> where T : notnull
         if (reader.ShouldBuffer(sizeof(int)))
             await reader.Buffer(async, sizeof(int), cancellationToken).ConfigureAwait(false);
 
-        // TODO we can make a nice thread-static cache for this.
-        using var builder = new CompositeBuilder<T>(_composite);
+        // TODO we can make a nice thread-static cache for the builder.
+        object builder = _composite.ConstructorParameters is 0
+            ? _composite.Constructor([])
+            : new CompositeBuilder<T>(_composite);
 
         var count = reader.ReadInt32();
         if (count != _composite.Fields.Count)
@@ -124,7 +126,7 @@ sealed class CompositeConverter<T> : PgStreamingConverter<T> where T : notnull
             }
         }
 
-        return builder.Complete();
+        return builder is CompositeBuilder<T> compositeBuilder ? compositeBuilder.Complete() : (T)builder;
     }
 
     protected override Size BindValue(in BindContext context, T value, ref object? writeState)
