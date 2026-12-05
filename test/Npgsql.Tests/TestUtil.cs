@@ -25,12 +25,16 @@ public static class TestUtil
     /// The connection string that will be used when opening the connection to the tests database.
     /// May be overridden in fixtures, e.g. to set special connection parameters
     /// </summary>
-    public static string ConnectionString { get; }
+    public static string ConnectionString { get; set; }
         = Environment.GetEnvironmentVariable("NPGSQL_TEST_DB") ?? DefaultConnectionString;
 
     public static bool IsOnBuildServer =>
         Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != null ||
         Environment.GetEnvironmentVariable("CI") != null;
+
+    public static bool IsOnDocker =>
+        Environment.GetEnvironmentVariable("NPGSQL_TEST_DB") == null &&
+        ConnectionString != DefaultConnectionString;
 
     /// <summary>
     /// Calls Assert.Ignore() unless we're on the build server, in which case calls
