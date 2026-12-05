@@ -1192,7 +1192,7 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
                 catch (Exception e)
                 {
                     // TODO: think of a better way to handle exceptions, see #1323 and #3163
-                    _commandLogger.LogDebug(e, "Exception caught while sending the request", Connector.Id);
+                    LogMessages.ExceptionWhenSendingRequest(_commandLogger, Connector.Id, e);
                 }
             }
         }

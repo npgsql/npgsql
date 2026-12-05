@@ -279,4 +279,20 @@ public class LoggingTests : TestBase
         Assert.That(batchCommands[0], Is.EqualTo("SELECT $1"));
         Assert.That(batchCommands[1], Is.EqualTo("SELECT $1, 9"));
     }
+
+    [Test]
+    public async Task Transaction_Rollback_logs_ConnectorId()
+    {
+        await using var dataSource = CreateLoggingDataSource(out var listLoggerProvider);
+        await using var conn = await dataSource.OpenConnectionAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+
+        using (listLoggerProvider.Record())
+        {
+            await tx.RollbackAsync();
+        }
+
+        var rollbackEvent = listLoggerProvider.Log.Single(l => l.Message == "Rolling back transaction");
+        AssertLoggingStateContains(rollbackEvent, "ConnectorId", conn.ProcessID);
+    }
 }

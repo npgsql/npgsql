@@ -1776,7 +1776,7 @@ public sealed partial class NpgsqlConnector
 
     internal Task Rollback(bool async, CancellationToken cancellationToken = default)
     {
-        ConnectionLogger.LogDebug("Rolling back transaction", Id);
+        LogMessages.RollingBackTransaction(ConnectionLogger, Id);
         return ExecuteInternalCommand(PregeneratedMessages.RollbackTransaction, async, cancellationToken);
     }
 
@@ -2046,7 +2046,7 @@ public sealed partial class NpgsqlConnector
                 var socketException = e.InnerException as SocketException;
                 if (socketException == null || socketException.SocketErrorCode != SocketError.ConnectionReset)
                 {
-                    ConnectionLogger.LogDebug(e, "Exception caught while attempting to cancel command", Id);
+                    LogMessages.ExceptionWhenCancellingCommand(ConnectionLogger, Id, e);
                     return false;
                 }
             }
@@ -2206,7 +2206,7 @@ public sealed partial class NpgsqlConnector
                 }
                 catch (Exception e)
                 {
-                    CopyLogger.LogWarning(e, "Error while cancelling COPY on connector close", Id);
+                    LogMessages.ErrorWhenCancellingCopyOnClose(CopyLogger, Id, e);
                 }
             }
 
@@ -2219,7 +2219,7 @@ public sealed partial class NpgsqlConnector
             }
             catch (Exception e)
             {
-                CopyLogger.LogWarning(e, "Error while disposing cancelled COPY on connector close", Id);
+                LogMessages.ErrorWhenDisposingCancelledCopyOnClose(CopyLogger, Id, e);
             }
         }
     }
@@ -2244,7 +2244,7 @@ public sealed partial class NpgsqlConnector
                 }
                 catch (Exception e)
                 {
-                    ConnectionLogger.LogError(e, "Exception while closing connector", Id);
+                    LogMessages.ExceptionWhileClosingConnector(ConnectionLogger, Id, e);
                     Debug.Assert(IsBroken);
                 }
             }
@@ -2370,7 +2370,7 @@ public sealed partial class NpgsqlConnector
     {
         lock (CleanupLock)
         {
-            ConnectionLogger.LogTrace("Cleaning up connector", Id);
+            LogMessages.CleaningUpConnector(ConnectionLogger, Id);
             Cleanup();
 
             if (_isKeepAliveEnabled)
@@ -2858,7 +2858,7 @@ public sealed partial class NpgsqlConnector
             }
             catch (Exception e2)
             {
-                ConnectionLogger.LogError(e2, "Further exception while breaking connector on keepalive failure", Id);
+                LogMessages.FurtherExceptionBreakingConnectorOnKeepaliveFailure(ConnectionLogger, Id, e2);
             }
         }
         finally
