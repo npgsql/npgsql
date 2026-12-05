@@ -260,6 +260,12 @@ sealed class SqlQueryParser
             switch (ch)
             {
             case '\'':
+                // A doubled quote is an escaped quote, so the string continues
+                if (currCharOfs < end && sql[currCharOfs] == '\'')
+                {
+                    currCharOfs++;
+                    break;
+                }
                 goto MaybeConcatenatedEscaped;
             case '\\':
             {
