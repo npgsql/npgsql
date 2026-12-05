@@ -83,6 +83,33 @@ class SqlQueryParserTests
         Assert.That(result.PositionalParameters, Is.Empty);
     }
 
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6788")]
+    public void Estring_with_doubled_quote()
+    {
+        // the doubled quote is an escaped quote, so :param is still inside the literal...
+        const string sql = @"SELECT E'it''s \' :param'";
+        var result = ParseCommand(sql, new NpgsqlParameter(":param", "foo")).Single();
+        Assert.That(result.FinalCommandText, Is.EqualTo(sql));
+        Assert.That(result.PositionalParameters, Is.Empty);
+
+        // ...and a placeholder after the literal is still found
+        var p = new NpgsqlParameter(":param", "foo");
+        result = ParseCommand(@"SELECT E'it''s \' x', :param", p).Single();
+        Assert.That(result.FinalCommandText, Is.EqualTo(@"SELECT E'it''s \' x', $1"));
+        Assert.That(result.PositionalParameters.Single(), Is.SameAs(p));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6788")]
+    public void Non_conforming_string_with_doubled_quote()
+    {
+        // with standard_conforming_strings off every '...' string is an escape string; this already
+        // worked (the parser re-entered the escaped state), and pins that it still does
+        const string sql = @"SELECT 'it''s \' :param'";
+        var result = ParseCommand(sql, [new NpgsqlParameter(":param", "foo")], standardConformingStrings: false).Single();
+        Assert.That(result.FinalCommandText, Is.EqualTo(sql));
+        Assert.That(result.PositionalParameters, Is.Empty);
+    }
+
     [Test]
     public void Multiquery_with_parameters()
     {
