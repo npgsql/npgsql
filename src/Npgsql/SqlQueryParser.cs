@@ -101,6 +101,8 @@ sealed class SqlQueryParser
         var currTokenBeg = 0;
         var blockCommentLevel = 0;
         var parenthesisLevel = 0;
+        // Nesting of BEGIN ATOMIC ... END (the body of a SQL-standard function or procedure), and of CASE ... END within it
+        var beginLevel = 0;
 
         None:
         if (currCharOfs >= end)
@@ -135,7 +137,7 @@ sealed class SqlQueryParser
                     goto NamedParamStart;
                 break;
             case ';':
-                if (parenthesisLevel == 0)
+                if (parenthesisLevel == 0 && beginLevel == 0)
                     goto SemiColon;
                 break;
             case '(':
@@ -144,8 +146,22 @@ sealed class SqlQueryParser
             case ')':
                 parenthesisLevel--;
                 break;
+            // Semicolons inside the body of a SQL-standard function or procedure (BEGIN ATOMIC ... END) don't end the
+            // statement. CASE also ends with END, so it's counted within such a body, as psql does.
+            case 'b':
+            case 'B':
+                if (parenthesisLevel == 0 && !IsIdentifier(lastChar) && IsBeginAtomic(sql, currCharOfs - 1))
+                    beginLevel++;
+                break;
+            case 'c':
+            case 'C':
+                if (beginLevel > 0 && parenthesisLevel == 0 && !IsIdentifier(lastChar) && IsKeyword(sql, currCharOfs - 1, "case"))
+                    beginLevel++;
+                break;
             case 'e':
             case 'E':
+                if (beginLevel > 0 && parenthesisLevel == 0 && !IsIdentifier(lastChar) && IsKeyword(sql, currCharOfs - 1, "end"))
+                    beginLevel--;
                 if (!IsLetter(lastChar))
                     goto EscapedStart;
                 break;
@@ -532,4 +548,21 @@ sealed class SqlQueryParser
 
     static bool IsParamNameChar(char ch)
         => char.IsLetterOrDigit(ch) || ch == '_' || ch == '.';  // why dot??
+
+    static bool IsBeginAtomic(string sql, int pos)
+    {
+        if (!IsKeyword(sql, pos, "begin"))
+            return false;
+
+        pos += "begin".Length;
+        while (pos < sql.Length && char.IsWhiteSpace(sql[pos]))
+            pos++;
+
+        return IsKeyword(sql, pos, "atomic");
+    }
+
+    // Matches the keyword case-insensitively at the given position, unless it's only the start of a longer identifier
+    static bool IsKeyword(string sql, int pos, string keyword)
+        => sql.AsSpan(pos).StartsWith(keyword, StringComparison.OrdinalIgnoreCase)
+           && (pos + keyword.Length == sql.Length || !IsIdentifier(sql[pos + keyword.Length]));
 }
