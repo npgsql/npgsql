@@ -1741,10 +1741,15 @@ public sealed class NpgsqlConnection : DbConnection, ICloneable, IComponent
     public static void ClearPool(NpgsqlConnection connection) => PoolManager.Clear(connection._connectionString);
 
     /// <summary>
-    /// Clear all connection pools. All idle physical connections in all pools are immediately closed, and any busy
-    /// connections which were opened before <see cref="ClearAllPools"/> was called will be closed when returned
-    /// to their pool.
+    /// Clear all connection pools managed by the global pool manager. All idle physical connections in these pools
+    /// are immediately closed, and any busy connections which were opened before <see cref="ClearAllPools"/> was called
+    /// will be closed when returned to their pool.
     /// </summary>
+    /// <remarks>
+    /// Pools created directly via <see cref="NpgsqlDataSource"/> aren't managed by the global pool manager and aren't
+    /// cleared by this method. Call <see cref="NpgsqlDataSource.Clear"/> on each such data source, or dispose it, to
+    /// clear its pool.
+    /// </remarks>
     public static void ClearAllPools() => PoolManager.ClearAll();
 
     /// <summary>
