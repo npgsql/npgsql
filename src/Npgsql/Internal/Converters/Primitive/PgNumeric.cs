@@ -235,7 +235,6 @@ readonly struct PgNumeric(ArraySegment<short> digits, short weight, short sign, 
         public decimal ToDecimal() => ToDecimal(Scale, Weight, _sign, Digits);
         public BigInteger ToBigInteger() => ToBigInteger(Weight, _sign, Digits);
 
-        int DigitCount => Digits.Length;
 
         /// <summary>
         ///
