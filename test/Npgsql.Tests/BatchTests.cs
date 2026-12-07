@@ -42,6 +42,45 @@ public class BatchTests : TestBase, IDisposable
     }
 
     [Test]
+    public async Task Reuse_batch_command_with_named_parameters()
+    {
+        await using var conn = await OpenConnectionAsync();
+        await using var batch = new NpgsqlBatch(conn);
+        var command = new NpgsqlBatchCommand("SELECT @p");
+        batch.BatchCommands.Add(command);
+
+        for (var i = 1; i <= 2; i++)
+        {
+            command.Parameters.Clear();
+            command.Parameters.AddWithValue("p", i);
+            Assert.That(await batch.ExecuteScalarAsync(), Is.EqualTo(i));
+            Assert.That(command.PositionalParameters, Has.Count.EqualTo(1));
+        }
+    }
+
+    [Test]
+    public async Task Reuse_batch_command_with_different_placeholder_types()
+    {
+        await using var conn = await OpenConnectionAsync();
+        await using var batch = new NpgsqlBatch(conn);
+        var command = new NpgsqlBatchCommand("SELECT $1");
+        batch.BatchCommands.Add(command);
+
+        command.Parameters.Add(new NpgsqlParameter { Value = 1 });
+        Assert.That(await batch.ExecuteScalarAsync(), Is.EqualTo(1));
+
+        command.CommandText = "SELECT @p";
+        command.Parameters.Clear();
+        command.Parameters.AddWithValue("p", 2);
+        Assert.That(await batch.ExecuteScalarAsync(), Is.EqualTo(2));
+        Assert.That(command.Parameters, Has.Count.EqualTo(1));
+
+        command.CommandText = "SELECT 3";
+        command.Parameters.Clear();
+        Assert.That(await batch.ExecuteScalarAsync(), Is.EqualTo(3));
+    }
+
+    [Test]
     public async Task Positional_parameters()
     {
         await using var conn = await OpenConnectionAsync();
