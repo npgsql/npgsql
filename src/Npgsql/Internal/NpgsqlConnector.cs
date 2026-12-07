@@ -1988,25 +1988,37 @@ public sealed partial class NpgsqlConnector
 
     void PerformUserCancellationUnsynchronized()
     {
-        if (AttemptPostgresCancellation && SupportsPostgresCancellation)
+        try
         {
-            var cancellationTimeout = Settings.CancellationTimeout;
-            if (PerformPostgresCancellation() && cancellationTimeout >= 0)
+            if (AttemptPostgresCancellation && SupportsPostgresCancellation)
             {
-                // TODO: according to docs, we treat 0 timeout as infinite, yet we do not change the actual value
-                // We should revisit this here and in NpgsqlReadBuffer
-                if (cancellationTimeout > 0)
+                var cancellationTimeout = Settings.CancellationTimeout;
+                if (PerformPostgresCancellation() && cancellationTimeout >= 0)
                 {
-                    ReadBuffer.Timeout = TimeSpan.FromMilliseconds(cancellationTimeout);
-                    ReadBuffer.Cts.CancelAfter(cancellationTimeout);
+                    // TODO: according to docs, we treat 0 timeout as infinite, yet we do not change the actual value
+                    // We should revisit this here and in NpgsqlReadBuffer
+                    if (cancellationTimeout > 0)
+                    {
+                        ReadBuffer.Timeout = TimeSpan.FromMilliseconds(cancellationTimeout);
+                        ReadBuffer.Cts.CancelAfter(cancellationTimeout);
+                    }
+
+                    return;
                 }
-
-                return;
             }
-        }
 
-        ReadBuffer.Timeout = _cancelImmediatelyTimeout;
-        ReadBuffer.Cts.Cancel();
+            ReadBuffer.Timeout = _cancelImmediatelyTimeout;
+            ReadBuffer.Cts.Cancel();
+        }
+        catch (Exception e)
+        {
+            // In some rare cases changing timeout on a socket might throw SocketException
+            // For example, if we race with RST on macOS
+            // PerformPostgresCancellation already catches all exceptions, so we handle here everything related to ReadBuffer
+            // To make sure it's not surfaced to user's code, catch it here as most likely connection is dead anyway
+            // See #6792
+            ConnectionLogger.LogDebug(e, "Exception caught while attempting to set timeout after cancelling command on connector {Id}", Id);
+        }
     }
 
     /// <summary>
