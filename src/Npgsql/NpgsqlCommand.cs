@@ -893,6 +893,9 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
         if (string.IsNullOrEmpty(commandText))
             ThrowHelper.ThrowInvalidOperationException("CommandText property has not been initialized");
 
+        // Explicit batch commands can be processed repeatedly without going through Reset().
+        batchCommand?.ResetPositionalParameters();
+
         switch (commandType)
         {
         case CommandType.Text:

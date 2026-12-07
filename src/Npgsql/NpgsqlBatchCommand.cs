@@ -258,13 +258,14 @@ public sealed class NpgsqlBatchCommand : DbBatchCommand
         Rows = 0;
         OID = 0;
         PreparedStatement = null;
+        ResetPositionalParameters();
+    }
 
-        if (ReferenceEquals(_inputParameters, _ownedInputParameters))
-            PositionalParameters.Clear();
-        else if (_inputParameters is not null)
-            _inputParameters = null; // We're pointing at a user's NpgsqlParameterCollection
-        Debug.Assert(_inputParameters is null || _inputParameters.Count == 0);
-        Debug.Assert(_ownedInputParameters is null || _ownedInputParameters.Count == 0);
+    internal void ResetPositionalParameters()
+    {
+        // The active list may belong to the caller's parameter collection. Only clear our own list.
+        _inputParameters = null;
+        _ownedInputParameters?.Clear();
     }
 
     internal void ApplyCommandComplete(CommandCompleteMessage msg)
