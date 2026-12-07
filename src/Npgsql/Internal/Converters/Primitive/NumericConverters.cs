@@ -98,7 +98,7 @@ sealed class DecimalNumericConverter<T> : PgBufferedConverter<T> where T : INumb
     public override T Read(PgReader reader)
     {
         var digitCount = reader.ReadInt16();
-        var digits = stackalloc short[StackAllocByteThreshold / sizeof(short)].Slice(0, digitCount);;
+        var digits = stackalloc short[StackAllocByteThreshold / sizeof(short)].Slice(0, digitCount);
         var value = ConvertTo(NumericConverter.Read(reader, digits));
         return value;
     }
