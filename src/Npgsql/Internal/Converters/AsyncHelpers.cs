@@ -37,7 +37,7 @@ static class AsyncHelpers
 
     public sealed class CompletionSource<T> : CompletionSource
     {
-        AsyncValueTaskMethodBuilder<T> _amb;
+        readonly AsyncValueTaskMethodBuilder<T> _amb;
 
         public ValueTask<T> Task { get; }
 
