@@ -58,7 +58,7 @@ static class AsyncHelpers
 
     public sealed class PoolingCompletionSource<T> : CompletionSource
     {
-        PoolingAsyncValueTaskMethodBuilder<T> _amb;
+        readonly PoolingAsyncValueTaskMethodBuilder<T> _amb;
 
         public ValueTask<T> Task { get; }
 
