@@ -29,6 +29,9 @@ public readonly struct NpgsqlTimeout
 
     internal void CheckAndApply(NpgsqlConnector connector)
     {
+        if (connector.UserCancellationRequested)
+            connector.UserCancellationToken.ThrowIfCancellationRequested();
+
         if (!IsSet)
             return;
 
