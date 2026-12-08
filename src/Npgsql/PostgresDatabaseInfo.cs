@@ -100,13 +100,13 @@ class PostgresDatabaseInfo : NpgsqlDatabaseInfo
     /// </returns>
     internal async Task LoadPostgresInfo(NpgsqlConnector conn, NpgsqlTimeout timeout, bool async, CancellationToken cancellationToken)
     {
-        using (conn.StartUserAction(ConnectorState.Executing, cancellationToken))
+        using (conn.StartUserAction(ConnectorState.Executing, cancellationToken, attemptPgCancellation: conn.Connection is not null))
         {
             HasIntegerDateTimes =
                 conn.PostgresParameters.TryGetValue("integer_datetimes", out var intDateTimes) &&
                 intDateTimes == "on";
 
-            _types = await LoadBackendTypes(conn, timeout, async).ConfigureAwait(false);
+            _types = await LoadBackendTypes(conn, timeout, async, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -205,12 +205,13 @@ ORDER BY oid{(withEnumSortOrder ? ", enumsortorder" : "")};";
     /// <param name="conn">The database connection.</param>
     /// <param name="timeout">The timeout while loading types from the backend.</param>
     /// <param name="async">True to load types asynchronously.</param>
+    /// <param name="cancellationToken">An optional token to cancel the asynchronous operation. The default value is <see cref="CancellationToken.None"/>.</param>
     /// <returns>
     /// A collection of types loaded from the backend.
     /// </returns>
     /// <exception cref="TimeoutException" />
     /// <exception cref="ArgumentOutOfRangeException">Unknown typtype for type '{internalName}' in pg_type: {typeChar}.</exception>
-    async Task<List<PostgresType>> LoadBackendTypes(NpgsqlConnector conn, NpgsqlTimeout timeout, bool async)
+    async Task<List<PostgresType>> LoadBackendTypes(NpgsqlConnector conn, NpgsqlTimeout timeout, bool async, CancellationToken cancellationToken)
     {
         var versionQuery = "SELECT version();";
         var typeLoading = conn.DataSource.Configuration.TypeLoading;
@@ -252,11 +253,11 @@ ORDER BY oid{(withEnumSortOrder ? ", enumsortorder" : "")};";
         var isReplicationConnection = conn.Settings.ReplicationMode != ReplicationMode.Off;
         if (isReplicationConnection)
         {
-            await conn.WriteQuery(versionQuery, async).ConfigureAwait(false);
-            await conn.WriteQuery(SanitizeForReplicationConnection(loadTypesQuery), async).ConfigureAwait(false);
-            await conn.WriteQuery(SanitizeForReplicationConnection(loadCompositeTypesQuery), async).ConfigureAwait(false);
+            await conn.WriteQuery(versionQuery, async, cancellationToken).ConfigureAwait(false);
+            await conn.WriteQuery(SanitizeForReplicationConnection(loadTypesQuery), async, cancellationToken).ConfigureAwait(false);
+            await conn.WriteQuery(SanitizeForReplicationConnection(loadCompositeTypesQuery), async, cancellationToken).ConfigureAwait(false);
             if (SupportsEnumTypes)
-                await conn.WriteQuery(SanitizeForReplicationConnection(loadEnumFieldsQuery), async).ConfigureAwait(false);
+                await conn.WriteQuery(SanitizeForReplicationConnection(loadEnumFieldsQuery), async, cancellationToken).ConfigureAwait(false);
 
             static string SanitizeForReplicationConnection(string str)
             {
@@ -332,9 +333,9 @@ ORDER BY oid{(withEnumSortOrder ? ", enumsortorder" : "")};";
 
             if (SupportsEnumTypes)
                 batchQuery.AppendLine(loadEnumFieldsQuery);
-            await conn.WriteQuery(batchQuery.ToString(), async).ConfigureAwait(false);
+            await conn.WriteQuery(batchQuery.ToString(), async, cancellationToken).ConfigureAwait(false);
         }
-        await conn.Flush(async).ConfigureAwait(false);
+        await conn.Flush(async, cancellationToken).ConfigureAwait(false);
         var byOID = new Dictionary<uint, PostgresType>();
 
         // First read the PostgreSQL version

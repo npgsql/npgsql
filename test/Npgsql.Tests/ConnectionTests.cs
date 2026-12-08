@@ -304,6 +304,281 @@ public class ConnectionTests : TestBase
         Assert.That(conn.State, Is.EqualTo(ConnectionState.Closed));
     }
 
+    public enum StalledStartupPhase
+    {
+        SslNegotiation,
+        Authentication,
+        ReadyForQuery,
+        Bootstrap
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6790")]
+    public async Task Open_physical_startup_cancel(
+        [Values] StalledStartupPhase phase,
+        [Values] bool pooling,
+        [Values(0, 60)] int timeoutSeconds)
+    {
+        using var listenSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listenSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listenSocket.Listen(1);
+        var port = ((IPEndPoint)listenSocket.LocalEndPoint!).Port;
+
+        var stageReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var testFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            var clientSocket = await listenSocket.AcceptAsync();
+            var stream = new NetworkStream(clientSocket, ownsSocket: true);
+            var readBuffer = new NpgsqlReadBuffer(
+                null!, stream, clientSocket, NpgsqlReadBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding, NpgsqlWriteBuffer.RelaxedUTF8Encoding);
+            var writeBuffer = new NpgsqlWriteBuffer(
+                null!, stream, clientSocket, NpgsqlWriteBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding);
+            using var server = new PgServerMock(stream, readBuffer, writeBuffer, processId: 1);
+
+            switch (phase)
+            {
+            case StalledStartupPhase.SslNegotiation:
+                await readBuffer.EnsureAsync(8);
+                break;
+
+            case StalledStartupPhase.Authentication:
+                await readBuffer.EnsureAsync(8);
+                var startupLen = readBuffer.ReadInt32();
+                _ = readBuffer.ReadInt32();
+                await readBuffer.EnsureAsync(startupLen - 8);
+                break;
+
+            case StalledStartupPhase.ReadyForQuery:
+                await readBuffer.EnsureAsync(8);
+                var authStartupLen = readBuffer.ReadInt32();
+                _ = readBuffer.ReadInt32();
+                await readBuffer.EnsureAsync(authStartupLen - 8);
+                await server.WriteAuthenticateOk().FlushAsync();
+                break;
+
+            case StalledStartupPhase.Bootstrap:
+                await server.Startup(MockState.MultipleHostsDisabled);
+                await readBuffer.EnsureAsync(1);
+                break;
+            }
+
+            stageReached.SetResult();
+            await testFinished.Task;
+        });
+
+        try
+        {
+            var csb = new NpgsqlConnectionStringBuilder
+            {
+                Host = IPAddress.Loopback.ToString(),
+                Port = port,
+                Username = "postgres",
+                Password = "password",
+                Database = "postgres",
+                Pooling = pooling,
+                Timeout = timeoutSeconds,
+                SslMode = phase == StalledStartupPhase.SslNegotiation ? SslMode.Prefer : SslMode.Disable
+            };
+
+            if (phase != StalledStartupPhase.Bootstrap)
+            {
+#pragma warning disable CS0618 // Type or member is obsolete
+                csb.ServerCompatibilityMode = ServerCompatibilityMode.NoTypeLoading;
+#pragma warning restore CS0618
+            }
+
+            await using var dataSource = NpgsqlDataSource.Create(csb);
+            await using var conn = dataSource.CreateConnection();
+            using var cts = new CancellationTokenSource();
+
+            var openTask = conn.OpenAsync(cts.Token);
+            await stageReached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            cts.Cancel();
+
+            var ex = (await Assert.ThrowsAsync<OperationCanceledException>(async () => await openTask.WaitAsync(TimeSpan.FromSeconds(5))))!;
+            Assert.That(ex.CancellationToken, Is.EqualTo(cts.Token));
+            Assert.That(conn.State, Is.EqualTo(ConnectionState.Closed));
+        }
+        finally
+        {
+            testFinished.TrySetResult();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Server socket closed when client cancelled
+            }
+        }
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6790")]
+    public async Task Open_physical_startup_cancel_releases_pool_slot()
+    {
+        using var listenSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listenSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listenSocket.Listen(2);
+        var port = ((IPEndPoint)listenSocket.LocalEndPoint!).Port;
+
+        var firstAttemptStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstClient = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeSecondClient = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using (var stalledClient = await listenSocket.AcceptAsync())
+            await using (var stalledStream = new NetworkStream(stalledClient, ownsSocket: true))
+            using (var stalledReadBuffer = new NpgsqlReadBuffer(
+                null!, stalledStream, stalledClient, NpgsqlReadBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding, NpgsqlWriteBuffer.RelaxedUTF8Encoding))
+            {
+                await stalledReadBuffer.EnsureAsync(8);
+                firstAttemptStalled.SetResult();
+                await releaseFirstClient.Task;
+            }
+
+            var healthyClient = await listenSocket.AcceptAsync();
+            var healthyStream = new NetworkStream(healthyClient, ownsSocket: true);
+            var readBuffer = new NpgsqlReadBuffer(
+                null!, healthyStream, healthyClient, NpgsqlReadBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding, NpgsqlWriteBuffer.RelaxedUTF8Encoding);
+            var writeBuffer = new NpgsqlWriteBuffer(
+                null!, healthyStream, healthyClient, NpgsqlWriteBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding);
+            using var server = new PgServerMock(healthyStream, readBuffer, writeBuffer, processId: 42);
+
+            await readBuffer.EnsureAsync(8);
+            _ = readBuffer.ReadInt32();
+            _ = readBuffer.ReadInt32();
+            writeBuffer.WriteByte((byte)'N');
+            await writeBuffer.Flush(async: true);
+
+            await server.Startup(MockState.MultipleHostsDisabled);
+            await disposeSecondClient.Task;
+        });
+
+        try
+        {
+            var csb = new NpgsqlConnectionStringBuilder
+            {
+                Host = IPAddress.Loopback.ToString(),
+                Port = port,
+                Username = "postgres",
+                Password = "password",
+                Database = "postgres",
+                Pooling = true,
+                MaxPoolSize = 1,
+                Timeout = 60,
+                SslMode = SslMode.Prefer,
+#pragma warning disable CS0618 // Type or member is obsolete
+                ServerCompatibilityMode = ServerCompatibilityMode.NoTypeLoading
+#pragma warning restore CS0618
+            };
+
+            await using var dataSource = NpgsqlDataSource.Create(csb);
+            using (var cts = new CancellationTokenSource())
+            {
+                var openTask = dataSource.OpenConnectionAsync(cts.Token).AsTask();
+                await firstAttemptStalled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                cts.Cancel();
+                await Assert.ThrowsAsync<OperationCanceledException>(async () => await openTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+
+            releaseFirstClient.TrySetResult();
+
+            await using var conn = await dataSource.OpenConnectionAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(conn.State, Is.EqualTo(ConnectionState.Open));
+            Assert.That(conn.ProcessID, Is.EqualTo(42));
+        }
+        finally
+        {
+            releaseFirstClient.TrySetResult();
+            disposeSecondClient.TrySetResult();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Ignore mock teardown errors
+            }
+        }
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6790")]
+    public async Task Open_physical_startup_cancel_after_ssl_prefer_fallback()
+    {
+        using var listenSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listenSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listenSocket.Listen(2);
+        var port = ((IPEndPoint)listenSocket.LocalEndPoint!).Port;
+
+        var retryStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var testFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using (var firstClient = await listenSocket.AcceptAsync())
+            await using (var firstStream = new NetworkStream(firstClient, ownsSocket: true))
+            using (var firstReadBuffer = new NpgsqlReadBuffer(
+                null!, firstStream, firstClient, NpgsqlReadBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding, NpgsqlWriteBuffer.RelaxedUTF8Encoding))
+            {
+                await firstReadBuffer.EnsureAsync(8);
+                firstStream.WriteByte((byte)'S');
+                await firstStream.FlushAsync();
+            }
+
+            using var secondClient = await listenSocket.AcceptAsync();
+            await using var secondStream = new NetworkStream(secondClient, ownsSocket: true);
+            using var secondReadBuffer = new NpgsqlReadBuffer(
+                null!, secondStream, secondClient, NpgsqlReadBuffer.DefaultSize, NpgsqlWriteBuffer.UTF8Encoding, NpgsqlWriteBuffer.RelaxedUTF8Encoding);
+            await secondReadBuffer.EnsureAsync(8);
+            var startupLen = secondReadBuffer.ReadInt32();
+            _ = secondReadBuffer.ReadInt32();
+            await secondReadBuffer.EnsureAsync(startupLen - 8);
+            retryStalled.SetResult();
+            await testFinished.Task;
+        });
+
+        try
+        {
+            var csb = new NpgsqlConnectionStringBuilder
+            {
+                Host = IPAddress.Loopback.ToString(),
+                Port = port,
+                Username = "postgres",
+                Password = "password",
+                Database = "postgres",
+                Pooling = true,
+                Timeout = 0,
+                SslMode = SslMode.Prefer
+            };
+
+            await using var dataSource = NpgsqlDataSource.Create(csb);
+            using var cts = new CancellationTokenSource();
+
+            var openTask = dataSource.OpenConnectionAsync(cts.Token).AsTask();
+            await retryStalled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            cts.Cancel();
+
+            var ex = (await Assert.ThrowsAsync<OperationCanceledException>(async () => await openTask.WaitAsync(TimeSpan.FromSeconds(5))))!;
+            Assert.That(ex.CancellationToken, Is.EqualTo(cts.Token));
+        }
+        finally
+        {
+            testFinished.TrySetResult();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Ignore mock teardown errors
+            }
+        }
+    }
+
     [Test]
     public void Bad_hostname()
     {

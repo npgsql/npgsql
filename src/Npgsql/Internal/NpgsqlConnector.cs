@@ -536,6 +536,8 @@ public sealed partial class NpgsqlConnector
             // If we fail to connect to the socket, there is no reason to retry even if SslMode/GssEncryption allows it
             await conn.RawOpen(timeout, async, cancellationToken).ConfigureAwait(false);
 
+            using var cancellationRegistration = conn.StartCancellableOperation(cancellationToken, attemptPgCancellation: false);
+
             try
             {
                 await conn.SetupEncryption(sslMode, gssEncMode, timeout, async, cancellationToken).ConfigureAwait(false);
@@ -543,7 +545,6 @@ public sealed partial class NpgsqlConnector
                 conn.WriteStartupMessage(username);
                 await conn.Flush(async, cancellationToken).ConfigureAwait(false);
 
-                using var cancellationRegistration = conn.StartCancellableOperation(cancellationToken, attemptPgCancellation: false);
                 await conn.Authenticate(username, timeout, async, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -571,7 +572,9 @@ public sealed partial class NpgsqlConnector
                 else
                     sslMode = sslMode == SslMode.Prefer ? SslMode.Disable : SslMode.Require;
 
-                conn.Cleanup();
+                cancellationRegistration.Dispose();
+                lock (conn.CancelLock)
+                    conn.Cleanup();
 
                 // If Prefer was specified and we failed (with SSL), retry without SSL.
                 // If Allow was specified and we failed (without SSL), retry with SSL
@@ -1924,16 +1927,15 @@ public sealed partial class NpgsqlConnector
 
     internal void PerformImmediateUserCancellation()
     {
-        var connection = Connection;
-        if (connection is null || UserCancellationRequested)
+        if (UserCancellationRequested)
             return;
 
         // Take the lock first to make sure there is no concurrent Break.
         // We should be safe to take it as Break only take it to set the state.
         lock (SyncObj)
         {
-            // The connector is dead, exit gracefully.
-            if (!IsConnected)
+            // The connector is dead or idle, exit gracefully.
+            if (State is ConnectorState.Closed or ConnectorState.Broken or ConnectorState.Ready)
                 return;
             // The connector is still alive, take the CancelLock before exiting SingleUseLock.
             // If a break will happen after, it's going to wait for the cancellation to complete.
@@ -1942,6 +1944,9 @@ public sealed partial class NpgsqlConnector
 
         try
         {
+            if (ReadBuffer is null)
+                return;
+
             // Set the flag first before waiting on ReadingPrependedMessagesMRE.
             // That way we're making sure that in case we're racing with ReadingPrependedMessagesMRE.Set
             // that it's going to read the new value of the flag and request cancellation
