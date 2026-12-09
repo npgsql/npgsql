@@ -41,6 +41,12 @@ sealed class PreparedStatement
     /// </summary>
     internal PreparedStatement? StatementBeingReplaced;
 
+    /// <summary>
+    /// Whether this statement was invalidated before another statement started replacing it. If that replacement is aborted,
+    /// the statement must stay invalidated rather than become prepared again.
+    /// </summary>
+    internal bool WasInvalidated;
+
     internal int AutoPreparedSlotIndex { get; set; }
 
     internal long LastUsed { get; set; }
@@ -112,14 +118,14 @@ sealed class PreparedStatement
 
         // We were planned for preparation, but a failure occurred and we did not carry that out.
         // Remove it from the BySql dictionary, and place back the statement we were planned to replace (possibly null), setting
-        // its state back to prepared.
+        // its state back to what it was.
         _manager.BySql.Remove(Sql);
 
         if (!IsExplicit)
         {
             _manager.AutoPrepared[AutoPreparedSlotIndex] = StatementBeingReplaced;
             if (StatementBeingReplaced is not null)
-                StatementBeingReplaced.State = PreparedState.Prepared;
+                StatementBeingReplaced.State = StatementBeingReplaced.WasInvalidated ? PreparedState.Invalidated : PreparedState.Prepared;
         }
 
         State = PreparedState.Unprepared;
@@ -127,7 +133,9 @@ sealed class PreparedStatement
 
     internal void CompleteUnprepare()
     {
-        _manager.BySql.Remove(Sql);
+        // The SQL may already map to the statement replacing this one (same SQL, e.g. when replacing an invalidated statement)
+        if (_manager.BySql.TryGetValue(Sql, out var statement) && statement == this)
+            _manager.BySql.Remove(Sql);
         _manager.NumPrepared--;
 
         State = PreparedState.Unprepared;

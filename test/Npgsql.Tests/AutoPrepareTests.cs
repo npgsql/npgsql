@@ -3,6 +3,7 @@ using NUnit.Framework;
 using System;
 using System.Data;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using static Npgsql.Tests.TestUtil;
 
@@ -168,6 +169,13 @@ public class AutoPrepareTests : TestBase
 
         // cmd1's statement is no longer valid (has been closed), make sure it still works (will run unprepared)
         cmd2.ExecuteScalar();
+
+        // Other commands with the same SQL should use the explicit statement rather than prepare another one
+        using (var cmd4 = new NpgsqlCommand("SELECT 1", conn))
+        {
+            cmd4.ExecuteNonQuery(); cmd4.ExecuteNonQuery();
+        }
+        Assert.That(checkCmd.ExecuteScalar(), Is.EqualTo(1));
 
         // Trigger autoprepare on a different query to confirm we didn't leave replaced statement in a bad state
         using var cmd3 = new NpgsqlCommand("SELECT 2", conn);
@@ -618,6 +626,378 @@ LANGUAGE 'plpgsql';
 
         // However, Npgsql should invalidate the prepared statement in this case, so the next execution should work
         await Assert.DoesNotThrowAsync(() => command.ExecuteNonQueryAsync());
+
+        // Other commands with the same SQL should use the replacing statement rather than prepare another one
+        for (var i = 0; i < 2; i++)
+            await connection.ExecuteNonQueryAsync(command.CommandText);
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task Auto_prepared_statement_invalidation_in_batch_with_error_barriers()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+        var table = await CreateTempTable(connection, "foo int");
+
+        await using var batch = new NpgsqlBatch(connection)
+        {
+            EnableErrorBarriers = true,
+            BatchCommands = { new($"SELECT * FROM {table}"), new("SELECT 2") }
+        };
+        await batch.ExecuteNonQueryAsync();
+
+        await connection.ExecuteNonQueryAsync($"ALTER TABLE {table} RENAME COLUMN foo TO bar");
+
+        // SELECT 2 is still prepared and gets consumed after the 0A000, so only the invalidated statement may be detached
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => batch.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.FeatureNotSupported));
+        await Assert.DoesNotThrowAsync(() => batch.ExecuteNonQueryAsync());
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_with_bind_failure([Values] bool replaceExisting)
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 1;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        if (replaceExisting)
+            Assert.That(await connection.ExecuteScalarAsync("SELECT 1"), Is.EqualTo(1));
+
+        await using var command = new NpgsqlCommand("SELECT 1 / $1", connection) { Parameters = { new() { Value = 0 } } };
+
+        // Parse succeeds, but planning during Bind fails (constant folding of 1 / 0), so we never get the RowDescription
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteScalarAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        // The next executions must not reuse the statement without a RowDescription (unexpected DataRow)
+        command.Parameters[0].Value = 1;
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(1));
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(1));
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(1));
+
+        if (replaceExisting)
+            Assert.That(await connection.ExecuteScalarAsync("SELECT 1"), Is.EqualTo(1));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_with_bind_failure_in_batch_with_error_barriers()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        // SELECT 2 is already prepared, so it's sent with just a Bind and its result is consumed after the error
+        Assert.That(await connection.ExecuteScalarAsync("SELECT 2"), Is.EqualTo(2));
+
+        await using var batch = new NpgsqlBatch(connection)
+        {
+            EnableErrorBarriers = true,
+            BatchCommands =
+            {
+                new("SELECT 1 / $1") { Parameters = { new() { Value = 0 } } },
+                new("SELECT 2")
+            }
+        };
+
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => batch.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        batch.BatchCommands[0].Parameters[0].Value = 1;
+        for (var i = 0; i < 2; i++)
+        {
+            await using var reader = await batch.ExecuteReaderAsync();
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+            Assert.That(await reader.NextResultAsync());
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(2));
+        }
+
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(2));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_duplicate_in_batch_with_bind_failure_and_error_barriers()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        await using var batch = new NpgsqlBatch(connection)
+        {
+            EnableErrorBarriers = true,
+            BatchCommands =
+            {
+                new("SELECT 1 / $1") { Parameters = { new() { Value = 0 } } },
+                new("SELECT 1 / $1") { Parameters = { new() { Value = 1 } } }
+            }
+        };
+
+        // The first command fails before getting the RowDescription, but the error barrier lets the second one execute
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => batch.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        batch.BatchCommands[0].Parameters[0].Value = 1;
+        for (var i = 0; i < 3; i++)
+        {
+            await using var reader = await batch.ExecuteReaderAsync();
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+            Assert.That(await reader.NextResultAsync());
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+        }
+
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(1));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_with_cancellation_during_bind([Values] bool commandTimeout)
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        // Immutable, so a custom plan evaluates it while planning during Bind, before the RowDescription
+        await connection.ExecuteNonQueryAsync("""
+            CREATE FUNCTION pg_temp.slow_identity(int) RETURNS int IMMUTABLE LANGUAGE plpgsql
+            AS $$ BEGIN IF $1 > 0 THEN PERFORM pg_sleep($1); END IF; RETURN $1; END $$
+            """);
+        await using var command = new NpgsqlCommand("SELECT pg_temp.slow_identity($1)", connection)
+        {
+            Parameters = { new() { Value = 5 } }
+        };
+        var numPrepared = connection.Connector!.PreparedStatementManager.NumPrepared;
+
+        // The cancellation lands during Bind, so we get a 57014 instead of the RowDescription
+        if (commandTimeout)
+        {
+            command.CommandTimeout = 1;
+            await Assert.ThatAsync(() => command.ExecuteScalarAsync(), Throws.Exception
+                .TypeOf<NpgsqlException>()
+                .With.InnerException.TypeOf<TimeoutException>());
+            command.CommandTimeout = 30;
+        }
+        else
+        {
+            using var cancellationSource = new CancellationTokenSource(500);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => command.ExecuteScalarAsync(cancellationSource.Token));
+        }
+        Assert.That(connection.FullState, Is.EqualTo(ConnectionState.Open));
+        // The statement did get parsed before the cancellation
+        Assert.That(connection.Connector.PreparedStatementManager.NumPrepared, Is.EqualTo(numPrepared + 1));
+
+        // Auto-preparing an unrelated statement scans the slots, including the one of the cancelled statement
+        Assert.That(await connection.ExecuteScalarAsync("SELECT 2"), Is.EqualTo(2));
+
+        command.Parameters[0].Value = 0;
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(0));
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(0));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_duplicate_in_batch_with_bind_failure([Values] bool errorBarrierAfterDuplicate)
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        // With the error barrier, SELECT 2 still gets consumed after the error
+        await using var batch = new NpgsqlBatch(connection)
+        {
+            BatchCommands =
+            {
+                new("SELECT 1 / $1") { Parameters = { new() { Value = 0 } } },
+                new("SELECT 1 / $1") { Parameters = { new() { Value = 1 } }, AppendErrorBarrier = errorBarrierAfterDuplicate },
+                new("SELECT 2")
+            }
+        };
+
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => batch.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        // The second command shares the statement which the first one failed to prepare, and must not execute it as is
+        batch.BatchCommands.RemoveAt(0);
+        for (var i = 0; i < 2; i++)
+        {
+            await using var reader = await batch.ExecuteReaderAsync();
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+            Assert.That(await reader.NextResultAsync());
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(2));
+        }
+
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(2));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_duplicate_in_multi_statement_command_with_bind_failure()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        await using var command = new NpgsqlCommand("SELECT 1 / @p; SELECT 1 / @p", connection);
+        command.Parameters.AddWithValue("p", 0);
+
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        command.Parameters[0].Value = 1;
+        for (var i = 0; i < 2; i++)
+        {
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+            Assert.That(await reader.NextResultAsync());
+            Assert.That(await reader.ReadAsync());
+            Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+        }
+
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(1));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_with_bind_failure_and_aborted_replacement()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        await using var preparedCommand = new NpgsqlCommand("SELECT 2 / $1", connection) { Parameters = { new() { Value = 1 } } };
+        Assert.That(await preparedCommand.ExecuteScalarAsync(), Is.EqualTo(2));
+
+        await using var command = new NpgsqlCommand("SELECT 1 / $1", connection) { Parameters = { new() { Value = 0 } } };
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteScalarAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        // SELECT 3 is planned to replace the invalidated statement, but the batch fails before that happens.
+        // The invalidated statement must not become prepared again.
+        await using var batch = new NpgsqlBatch(connection)
+        {
+            BatchCommands =
+            {
+                new("SELECT 2 / $1") { Parameters = { new() { Value = 0 } } },
+                new("SELECT 3")
+            }
+        };
+        exception = (await Assert.ThrowsAsync<PostgresException>(() => batch.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        command.Parameters[0].Value = 1;
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(1));
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(1));
+        Assert.That(connection.Connector!.PreparedStatementManager.NumPrepared, Is.EqualTo(2));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Auto_prepare_with_bind_failure_is_replaced_in_same_slot([Values] bool emptySlot)
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 2;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        // The second command ends up invalidated in the second slot. The first slot is either empty or invalidated as well.
+        await using var batch = new NpgsqlBatch(connection)
+        {
+            EnableErrorBarriers = true,
+            BatchCommands =
+            {
+                new("SELECT 1 / $1") { Parameters = { new() { Value = emptySlot ? 1 : 0 } } },
+                new("SELECT 2 / $1") { Parameters = { new() { Value = 0 } } }
+            }
+        };
+        await Assert.ThatAsync(() => batch.ExecuteNonQueryAsync(), Throws.InstanceOf<NpgsqlException>());
+
+        if (emptySlot)
+        {
+            // Explicit preparation moves the statement out of its auto-prepare slot
+            await using var explicitCommand = new NpgsqlCommand("SELECT 1 / $1", connection)
+            {
+                Parameters = { new() { Value = 1, NpgsqlDbType = NpgsqlDbType.Integer } }
+            };
+            await explicitCommand.PrepareAsync();
+        }
+
+        await using var command = new NpgsqlCommand("SELECT 2 / $1", connection) { Parameters = { new() { Value = 1 } } };
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(2));
+
+        // Fill and recycle the slots
+        for (var i = 3; i < 6; i++)
+            Assert.That(await connection.ExecuteScalarAsync($"SELECT {i}"), Is.EqualTo(i));
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(2));
+
+        Assert.That(await connection.ExecuteScalarAsync("SELECT COUNT(*) FROM pg_prepared_statements WHERE name LIKE '\\_auto%'"),
+            Is.EqualTo(2));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6391")]
+    public async Task Reuse_batch_with_different_connectors_after_bind_failure([Values] bool errorBarriers)
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 1;
+        });
+        await using var connection1 = await dataSource.OpenConnectionAsync();
+        await using var connection2 = await dataSource.OpenConnectionAsync();
+
+        // The same statement name refers to different statements on the two connectors
+        Assert.That(await connection1.ExecuteScalarAsync("SELECT 2"), Is.EqualTo(2));
+        Assert.That(await connection2.ExecuteScalarAsync("SELECT 3"), Is.EqualTo(3));
+
+        await using var batch = new NpgsqlBatch(connection1)
+        {
+            EnableErrorBarriers = errorBarriers,
+            BatchCommands =
+            {
+                new("SELECT 1 / $1") { Parameters = { new() { Value = 0 } } },
+                new("SELECT 2")
+            }
+        };
+        var exception = (await Assert.ThrowsAsync<PostgresException>(() => batch.ExecuteNonQueryAsync()))!;
+        Assert.That(exception.SqlState, Is.EqualTo(PostgresErrorCodes.DivisionByZero));
+
+        // SELECT 2 is still attached to its statement on the first connector, and must not be executed with it on the second
+        batch.Connection = connection2;
+        batch.BatchCommands[0].Parameters[0].Value = 1;
+        await using var reader = await batch.ExecuteReaderAsync();
+        Assert.That(await reader.ReadAsync());
+        Assert.That(reader.GetInt32(0), Is.EqualTo(1));
+        Assert.That(await reader.NextResultAsync());
+        Assert.That(await reader.ReadAsync());
+        Assert.That(reader.GetInt32(0), Is.EqualTo(2));
     }
 
     [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6432")]
