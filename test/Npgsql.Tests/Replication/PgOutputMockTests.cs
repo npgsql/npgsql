@@ -23,6 +23,57 @@ public class PgOutputMockTests : TestBase
     static readonly DateTime Timestamp1 = new(2026, 10, 24, 12, 0, 0, DateTimeKind.Utc);
     static readonly DateTime Timestamp2 = new(2026, 10, 24, 12, 0, 1, DateTimeKind.Utc);
 
+    [TestCase(0)]
+    [TestCase(2000)]
+    public async Task Logical_startup_cancellation_before_copy_both_response(int cancellationTimeout)
+    {
+        const int walReceiverTimeout = 250;
+        var timeout = cancellationTimeout == 0 ? walReceiverTimeout : cancellationTimeout;
+        var connectionStringBuilder = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            CancellationTimeout = cancellationTimeout
+        };
+
+        await using var postmaster = PgPostmasterMock.Start(connectionStringBuilder.ConnectionString, serverVersion: "16");
+        var (rc, server) = await postmaster.OpenReplicationConnection<LogicalReplicationConnection>();
+        await using var _ = rc;
+        rc.CommandTimeout = Timeout.InfiniteTimeSpan;
+        if (cancellationTimeout == 0)
+            rc.WalReceiverTimeout = TimeSpan.FromMilliseconds(walReceiverTimeout);
+        using var streamingCts = new CancellationTokenSource();
+
+        var messages = rc.StartReplication(Slot, new PgOutputReplicationOptions(["pub"], PgOutputProtocolVersion.V1), streamingCts.Token)
+            .GetAsyncEnumerator();
+        var moveNext = messages.MoveNextAsync().AsTask();
+        try
+        {
+            await server.ExpectMessage(FrontendMessageCode.Query).WaitAsync(ReplicationMock.Timeout);
+            var cancellationRequest = postmaster.WaitForCancellationRequest().AsTask();
+            streamingCts.Cancel();
+            await Task.WhenAll(
+                cancellationRequest,
+                server.WriteCopyBothResponse()
+                    .WriteKeepalive(Lsn1, replyRequested: true)
+                    .FlushAsync())
+                .WaitAsync(ReplicationMock.Timeout);
+            await server.ExpectStandbyStatusUpdate().WaitAsync(ReplicationMock.Timeout);
+
+            Assert.That(
+                async () => await moveNext.WaitAsync(TimeSpan.FromMilliseconds(timeout + 1000)),
+                Throws.InstanceOf<OperationCanceledException>());
+        }
+        finally
+        {
+            if (!moveNext.IsCompleted)
+            {
+                server.Close();
+                try { await moveNext; } catch { }
+            }
+
+            await messages.DisposeAsync();
+        }
+    }
+
     [Test, Description("Stream aborts without parallel streaming have no abort LSN or timestamp, whatever the protocol version. " +
                        "PostgreSQL 18.0-18.6 also sends them with streaming = off (bug #19616).")]
     public async Task Stream_abort_without_parallel_streaming(

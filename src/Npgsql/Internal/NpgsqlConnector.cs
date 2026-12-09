@@ -2009,6 +2009,28 @@ public sealed partial class NpgsqlConnector
         ReadBuffer.Cts.Cancel();
     }
 
+    internal void SetTimeoutsUnlessCancellationFallbackIsActive(TimeSpan readTimeout, TimeSpan writeTimeout)
+    {
+        // Serialize with cancellation callbacks so a concurrent startup timeout update cannot overwrite their fallback.
+        lock (CancelLock)
+        {
+            var readBuffer = ReadBuffer;
+            if (readBuffer is not null)
+            {
+                // A zero CancellationTimeout doesn't install a fallback, unless cancellation is immediate.
+                var cancellationFallbackIsActive =
+                    (UserCancellationRequested || PostgresCancellationPerformed) &&
+                    (Settings.CancellationTimeout != 0 || readBuffer.Timeout == _cancelImmediatelyTimeout);
+                if (!cancellationFallbackIsActive)
+                    readBuffer.Timeout = readTimeout;
+            }
+
+            var writeBuffer = WriteBuffer;
+            if (writeBuffer is not null)
+                writeBuffer.Timeout = writeTimeout;
+        }
+    }
+
     /// <summary>
     /// Creates another connector and sends a cancel request through it for this connector. This method never throws, but returns
     /// whether the cancellation attempt failed.
