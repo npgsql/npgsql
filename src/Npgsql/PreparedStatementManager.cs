@@ -191,37 +191,46 @@ sealed class PreparedStatementManager
             // Bingo, we've just passed the usage threshold, statement should get prepared
             LogMessages.AutoPreparingStatement(_commandLogger, sql, _connector.Id);
 
-            // Look for either an empty autoprepare slot, or the least recently used prepared statement which we'll replace it.
             var oldestLastUsed = long.MaxValue;
             var selectedIndex = -1;
-            for (var i = 0; i < AutoPrepared.Length; i++)
+            if (pStatement is { State: PreparedState.Invalidated, IsExplicit: false })
             {
-                var slot = AutoPrepared[i];
-
-                if (slot is null or { State: PreparedState.Invalidated })
+                // An invalidated statement still occupies its slot, and has to be replaced there.
+                selectedIndex = pStatement.AutoPreparedSlotIndex;
+                Debug.Assert(AutoPrepared[selectedIndex] == pStatement);
+            }
+            else
+            {
+                // Look for either an empty autoprepare slot, or the least recently used prepared statement which we'll replace it.
+                for (var i = 0; i < AutoPrepared.Length; i++)
                 {
-                    // We found a free or invalidated slot, exit the loop immediately
-                    selectedIndex = i;
-                    break;
-                }
+                    var slot = AutoPrepared[i];
 
-                switch (slot.State)
-                {
-                case PreparedState.Prepared:
-                    if (slot.LastUsed < oldestLastUsed)
+                    if (slot is null or { State: PreparedState.Invalidated })
                     {
+                        // We found a free or invalidated slot, exit the loop immediately
                         selectedIndex = i;
-                        oldestLastUsed = slot.LastUsed;
+                        break;
                     }
-                    break;
 
-                case PreparedState.BeingPrepared:
-                    // Slot has already been selected for preparation by an earlier statement in this batch. Skip it.
-                    continue;
+                    switch (slot.State)
+                    {
+                    case PreparedState.Prepared:
+                        if (slot.LastUsed < oldestLastUsed)
+                        {
+                            selectedIndex = i;
+                            oldestLastUsed = slot.LastUsed;
+                        }
+                        break;
 
-                default:
-                    ThrowHelper.ThrowInvalidOperationException($"Invalid {nameof(PreparedState)} state {slot.State} encountered when scanning prepared statement slots");
-                    return null;
+                    case PreparedState.BeingPrepared:
+                        // Slot has already been selected for preparation by an earlier statement in this batch. Skip it.
+                        continue;
+
+                    default:
+                        ThrowHelper.ThrowInvalidOperationException($"Invalid {nameof(PreparedState)} state {slot.State} encountered when scanning prepared statement slots");
+                        return null;
+                    }
                 }
             }
 
@@ -243,6 +252,8 @@ sealed class PreparedStatementManager
             }
             else
             {
+                var wasInvalidated = oldPreparedStatement.State == PreparedState.Invalidated;
+
                 // When executing an invalidated prepared statement, the old and the new statements are the same instance.
                 // Create a copy so that we have two distinct instances with their own states.
                 if (oldPreparedStatement == pStatement)
@@ -252,6 +263,8 @@ sealed class PreparedStatementManager
                         Name = oldPreparedStatement.Name
                     };
                 }
+
+                oldPreparedStatement.WasInvalidated = wasInvalidated;
 
                 pStatement.Name = oldPreparedStatement.Name;
                 pStatement.State = PreparedState.NotPrepared;
