@@ -468,7 +468,8 @@ public abstract class ReplicationConnection : IAsyncDisposable
 
             columnStream = new NpgsqlReadBuffer.ColumnStream(connector);
 
-            SetTimeouts(_walReceiverTimeout, CommandTimeout);
+            connector.SetTimeoutsUnlessCancellationFallbackIsActive(
+                ToBufferTimeout(_walReceiverTimeout), ToBufferTimeout(CommandTimeout));
 
             using (ExecutionContext.SuppressFlow()) // Don't capture the current ExecutionContext and its AsyncLocals onto the timer causing them to live forever
             {
