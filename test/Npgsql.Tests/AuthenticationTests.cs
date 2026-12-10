@@ -153,6 +153,45 @@ public class AuthenticationTests : TestBase
     }
 
     [Test]
+    public async Task Periodic_password_provider_dispose_during_refresh_does_not_fault()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
+        dataSourceBuilder.UsePeriodicPasswordProvider(
+            async (_, ct) =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                return "pw";
+            },
+            TimeSpan.FromMinutes(1),
+            TimeSpan.FromSeconds(10));
+
+        var dataSource = dataSourceBuilder.Build();
+        await entered.Task;
+
+        var refreshTask = (Task)typeof(NpgsqlDataSource)
+            .GetField("_passwordRefreshTask", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(dataSource)!;
+
+        await dataSource.DisposeAsync();
+
+        // Clean disposal must not fault _passwordRefreshTask with ObjectDisposedException or NpgsqlException.
+        await refreshTask;
+
+        // Also verify immediate disposal before the initial Task.Run reads the token never faults with ObjectDisposedException.
+        for (var i = 0; i < 50; i++)
+        {
+            var ds = dataSourceBuilder.Build();
+            var task = (Task)typeof(NpgsqlDataSource)
+                .GetField("_passwordRefreshTask", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(ds)!;
+            await ds.DisposeAsync();
+            await task;
+        }
+    }
+
+    [Test]
     public void Both_password_and_password_provider_is_not_supported()
     {
         var dataSourceBuilder = new NpgsqlDataSourceBuilder(TestUtil.ConnectionString);

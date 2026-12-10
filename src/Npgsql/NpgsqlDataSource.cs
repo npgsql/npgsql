@@ -142,13 +142,14 @@ public abstract class NpgsqlDataSource : DbDataSource
             Debug.Assert(_periodicPasswordProvider is not null);
 
             _timerPasswordProviderCancellationTokenSource = new();
+            var cancellationToken = _timerPasswordProviderCancellationTokenSource.Token;
 
             // Create the timer, but don't start it; the manual run below will schedule the first refresh.
             using (ExecutionContext.SuppressFlow()) // Don't capture the current ExecutionContext and its AsyncLocals onto the timer causing them to live forever
-                _periodicPasswordProviderTimer = new Timer(state => _ = RefreshPassword(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _periodicPasswordProviderTimer = new Timer(_ => _ = RefreshPassword(cancellationToken), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             // Trigger the first refresh attempt right now, outside the timer; this allows us to capture the Task so it can be observed
             // in GetPasswordAsync.
-            _passwordRefreshTask = Task.Run(RefreshPassword);
+            _passwordRefreshTask = Task.Run(() => RefreshPassword(cancellationToken));
         }
 
         // TODO this needs a rework, but for now we just avoid tracking multi-host data sources directly.
@@ -403,13 +404,20 @@ public abstract class NpgsqlDataSource : DbDataSource
         }
     }
 
-    async Task RefreshPassword()
+    async Task RefreshPassword(CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+            return;
+
         try
         {
-            _password = await _periodicPasswordProvider!(Settings, _timerPasswordProviderCancellationTokenSource!.Token).ConfigureAwait(false);
+            _password = await _periodicPasswordProvider!(Settings, cancellationToken).ConfigureAwait(false);
 
             _periodicPasswordProviderTimer!.Change(_periodicPasswordSuccessRefreshInterval, Timeout.InfiniteTimeSpan);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Data source was disposed; exit cleanly without logging an error or faulting the refresh task.
         }
         catch (Exception e)
         {
