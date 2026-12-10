@@ -48,6 +48,7 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
 #if DEBUG
         Debug.Assert(!_isRunning);
 #endif
+        CancellationToken token;
         lock (lockObject)
         {
             // if there was an attempt to cancel while the connector was breaking
@@ -67,13 +68,16 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
                 _cts.Dispose();
                 _cts = new CancellationTokenSource(Timeout);
             }
+
+            if (cancellationToken.CanBeCanceled)
+                _registration = cancellationToken.Register(static state => ((ResettableCancellationTokenSource)state!).Cancel(), this);
+
+            token = _cts.Token;
         }
-        if (cancellationToken.CanBeCanceled)
-            _registration = cancellationToken.Register(cts => ((CancellationTokenSource)cts!).Cancel(), _cts);
 #if DEBUG
         _isRunning = true;
 #endif
-        return _cts.Token;
+        return token;
     }
 
     /// <summary>
@@ -100,10 +104,13 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
     /// <returns>The <see cref="CancellationToken"/> from the wrapped <see cref="CancellationTokenSource"/></returns>
     public CancellationToken Reset()
     {
-        _registration?.Dispose();
-        _registration = null;
+        CancellationTokenRegistration? registration;
+        CancellationToken token;
         lock (lockObject)
         {
+            registration = _registration;
+            _registration = null;
+
             // if there was an attempt to cancel while the connector was breaking
             // we do nothing and return
             // as we're going to fail while reading or writing anyway
@@ -112,20 +119,26 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
 #if DEBUG
                 _isRunning = false;
 #endif
-                return CancellationToken.None;
+                token = CancellationToken.None;
             }
-
-            _cts.CancelAfter(InfiniteTimeSpan);
-            if (_cts.IsCancellationRequested)
+            else
             {
-                _cts.Dispose();
-                _cts = new CancellationTokenSource();
+                _cts.CancelAfter(InfiniteTimeSpan);
+                if (_cts.IsCancellationRequested)
+                {
+                    _cts.Dispose();
+                    _cts = new CancellationTokenSource();
+                }
+
+                token = _cts.Token;
             }
         }
+
+        registration?.Dispose();
 #if DEBUG
         _isRunning = false;
 #endif
-        return _cts.Token;
+        return token;
     }
 
     /// <summary>
@@ -135,10 +148,16 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
     /// </summary>
     public void ResetCts()
     {
-        if (_cts.IsCancellationRequested)
+        lock (lockObject)
         {
-            _cts.Dispose();
-            _cts = new CancellationTokenSource();
+            if (isDisposed)
+                return;
+
+            if (_cts.IsCancellationRequested)
+            {
+                _cts.Dispose();
+                _cts = new CancellationTokenSource();
+            }
         }
     }
 
@@ -156,15 +175,19 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
     /// </remarks>
     public void Stop()
     {
-        _registration?.Dispose();
-        _registration = null;
+        CancellationTokenRegistration? registration;
         lock (lockObject)
         {
+            registration = _registration;
+            _registration = null;
+
             // if there was an attempt to cancel while the connector was breaking
             // we do nothing
             if (!isDisposed)
                 _cts.CancelAfter(InfiniteTimeSpan);
         }
+
+        registration?.Dispose();
 #if DEBUG
         _isRunning = false;
 #endif
@@ -219,12 +242,16 @@ sealed class ResettableCancellationTokenSource(TimeSpan timeout) : IDisposable
     {
         Debug.Assert(!isDisposed);
 
+        CancellationTokenRegistration? registration;
         lock (lockObject)
         {
-            _registration?.Dispose();
+            registration = _registration;
+            _registration = null;
             _cts.Dispose();
 
             isDisposed = true;
         }
+
+        registration?.Dispose();
     }
 }
