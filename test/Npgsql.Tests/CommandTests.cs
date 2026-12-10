@@ -1642,4 +1642,31 @@ FROM
         Assert.That(command.Connection, Is.Null);
         Assert.That(command.CommandText, Is.EqualTo("SELECT 1"));
     }
+
+    [Test]
+    public async Task CancellationTimeout_zero_waits_infinitely_past_CommandTimeout([Values] bool async)
+    {
+        await using var postmaster = PgPostmasterMock.Start(ConnectionString);
+        await using var dataSource = postmaster.CreateDataSource(builder =>
+        {
+            builder.ConnectionStringBuilder.CommandTimeout = 1;
+            builder.ConnectionStringBuilder.CancellationTimeout = 0;
+        });
+        await using var conn = await dataSource.OpenConnectionAsync();
+        var server = await postmaster.WaitForServerConnection();
+
+        var queryTask = async
+            ? conn.ExecuteNonQueryAsync("SELECT 1")
+            : Task.Run(() => conn.ExecuteNonQuery("SELECT 1"));
+
+        await postmaster.WaitForCancellationRequest().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        // Delay longer than CommandTimeout (1s) before replying with 57014 query_canceled.
+        // CancellationTimeout=0 means wait infinitely for the cancellation response without breaking the connection.
+        await Task.Delay(1500);
+        await server.WriteCancellationResponse().WriteReadyForQuery().FlushAsync();
+
+        var ex = (await Assert.ThrowsAsync<NpgsqlException>(async () => await queryTask.WaitAsync(TimeSpan.FromSeconds(5))))!;
+        Assert.That(ex.InnerException, Is.TypeOf<TimeoutException>());
+        Assert.That(conn.State, Is.EqualTo(ConnectionState.Open));
+    }
 }
