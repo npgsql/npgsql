@@ -172,8 +172,9 @@ sealed partial class NpgsqlReadBuffer : IDisposable
                         var cancellationTimeout = connector.Settings.CancellationTimeout;
                         if (cancellationTimeout >= 0)
                         {
-                            if (cancellationTimeout > 0)
-                                Timeout = TimeSpan.FromMilliseconds(cancellationTimeout);
+                            Timeout = cancellationTimeout > 0
+                                ? TimeSpan.FromMilliseconds(cancellationTimeout)
+                                : InfiniteTimeSpan;
 
                             continue;
                         }
@@ -230,8 +231,9 @@ sealed partial class NpgsqlReadBuffer : IDisposable
                         var cancellationTimeout = connector.Settings.CancellationTimeout;
                         if (cancellationTimeout >= 0)
                         {
-                            if (cancellationTimeout > 0)
-                                Timeout = TimeSpan.FromMilliseconds(cancellationTimeout);
+                            Timeout = cancellationTimeout > 0
+                                ? TimeSpan.FromMilliseconds(cancellationTimeout)
+                                : InfiniteTimeSpan;
 
                             finalCt = Cts.Start(cancellationToken);
                             continue;
@@ -356,8 +358,9 @@ sealed partial class NpgsqlReadBuffer : IDisposable
                             var cancellationTimeout = connector.Settings.CancellationTimeout;
                             if (cancellationTimeout >= 0)
                             {
-                                if (cancellationTimeout > 0)
-                                    buffer.Timeout = TimeSpan.FromMilliseconds(cancellationTimeout);
+                                buffer.Timeout = cancellationTimeout > 0
+                                    ? TimeSpan.FromMilliseconds(cancellationTimeout)
+                                    : InfiniteTimeSpan;
 
                                 if (async)
                                     finalCt = buffer.Cts.Start();
