@@ -2911,8 +2911,6 @@ public sealed partial class NpgsqlConnector
             await Flush(async, cancellationToken).ConfigureAwait(false);
 
             var receivedNotification = false;
-            var expectedMessageCode = BackendMessageCode.RowDescription;
-
             while (true)
             {
                 IBackendMessage? msg;
@@ -2936,7 +2934,7 @@ public sealed partial class NpgsqlConnector
                 }
 
                 if (msg.Code != BackendMessageCode.ReadyForQuery)
-                    throw new NpgsqlException($"Received unexpected message of type {msg.Code} while expecting {expectedMessageCode} as part of keepalive");
+                    throw Break(new NpgsqlException($"Received unexpected message of type {msg.Code} while expecting {BackendMessageCode.ReadyForQuery} as part of keepalive"));
 
                 LogMessages.CompletedKeepalive(ConnectionLogger, Id);
 
@@ -2949,8 +2947,8 @@ public sealed partial class NpgsqlConnector
             if (timeout > 0)
             {
                 timeout -= (keepaliveMs + (int)Stopwatch.GetElapsedTime(keepaliveStartTimestamp).TotalMilliseconds);
-                // Make sure we don't accidentally set -1 as a timeout (because it's infinite)
-                timeout = Math.Max(timeout, 0);
+                if (timeout <= 0)
+                    return false;
             }
         }
     }
