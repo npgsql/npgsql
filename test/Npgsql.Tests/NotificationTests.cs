@@ -227,4 +227,55 @@ public class NotificationTests : TestBase
 
         await conn.ReloadTypesAsync();
     }
+
+    [Test]
+    public async Task Wait_with_keepalive_returns_false_when_timeout_expires_during_keepalive([Values] bool async)
+    {
+        await using var postmaster = Support.PgPostmasterMock.Start(ConnectionString);
+        await using var dataSource = CreateDataSource(
+            new NpgsqlConnectionStringBuilder(postmaster.ConnectionString) { KeepAlive = 1 }.ToString());
+        await using var conn = await dataSource.OpenConnectionAsync();
+        var server = await postmaster.WaitForServerConnection();
+
+        var waitTask = async
+            ? conn.WaitAsync(1200)
+            : Task.Run(() => conn.Wait(1200));
+
+        try
+        {
+            await server.ExpectMessage(FrontendMessageCode.Sync).WaitAsync(TimeSpan.FromSeconds(5));
+            // Delay so total elapsed (~1400ms) exceeds the 1200ms Wait timeout.
+            await Task.Delay(400);
+            await server.WriteReadyForQuery().FlushAsync();
+
+            var received = await waitTask.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.That(received, Is.False);
+        }
+        finally
+        {
+            if (!waitTask.IsCompleted)
+                server.Close();
+        }
+    }
+
+    [Test]
+    public async Task Wait_with_keepalive_breaks_connection_on_unexpected_message([Values] bool async)
+    {
+        await using var postmaster = Support.PgPostmasterMock.Start(ConnectionString);
+        await using var dataSource = CreateDataSource(
+            new NpgsqlConnectionStringBuilder(postmaster.ConnectionString) { KeepAlive = 1 }.ToString());
+        await using var conn = await dataSource.OpenConnectionAsync();
+        var server = await postmaster.WaitForServerConnection();
+
+        var waitTask = async
+            ? conn.WaitAsync(3000)
+            : Task.Run(() => conn.Wait(3000));
+
+        await server.ExpectMessage(FrontendMessageCode.Sync).WaitAsync(TimeSpan.FromSeconds(5));
+        await server.WriteCommandComplete().WriteReadyForQuery().FlushAsync();
+
+        var ex = (await Assert.ThrowsAsync<NpgsqlException>(async () => await waitTask.WaitAsync(TimeSpan.FromSeconds(5))))!;
+        Assert.That(ex.Message, Does.Contain(nameof(BackendMessageCode.ReadyForQuery)));
+        Assert.That(conn.FullState, Is.EqualTo(ConnectionState.Broken));
+    }
 }
