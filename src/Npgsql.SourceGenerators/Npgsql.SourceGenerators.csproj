@@ -15,6 +15,7 @@
 
         <!-- For this and the below, see https://github.com/dotnet/roslyn/discussions/47517#discussioncomment-64145 -->
         <PackageReference Include="Scriban.Signed" GeneratePathProperty="true" PrivateAssets="all" />
+        <PackageReference Include="System.Text.Json" />
     </ItemGroup>
 
     <PropertyGroup>
