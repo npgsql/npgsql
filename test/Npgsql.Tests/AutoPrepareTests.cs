@@ -2,7 +2,9 @@ using NpgsqlTypes;
 using NUnit.Framework;
 using System;
 using System.Data;
+using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using static Npgsql.Tests.TestUtil;
 
@@ -645,6 +647,74 @@ LANGUAGE 'plpgsql';
             batch.Connection = connection;
             await batch.ExecuteNonQueryAsync();
         }
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6803")]
+    public async Task Write_failure_while_auto_preparing_with_recycled_command()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 2;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        // The first execution makes the statement a candidate for auto-preparation
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT $1::bytea";
+            command.Parameters.Add(new NpgsqlParameter { Value = new MemoryStream([1]) });
+            await command.ExecuteNonQueryAsync();
+        }
+
+        // The second execution auto-prepares it, but writing it fails and breaks the connection
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT $1::bytea";
+            command.Parameters.Add(new NpgsqlParameter { Value = new FailingStream() });
+            await Assert.ThrowsAsync<IOException>(() => command.ExecuteNonQueryAsync());
+        }
+
+        // CreateCommand() hands out the same command again, which must no longer be marked as being prepared
+        await connection.OpenAsync();
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT 1";
+            Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(1));
+        }
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6803")]
+    public async Task Write_failure_while_auto_preparing_with_same_command()
+    {
+        await using var dataSource = CreateDataSource(csb =>
+        {
+            csb.MaxAutoPrepare = 10;
+            csb.AutoPrepareMinUsages = 2;
+        });
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand("SELECT $1::bytea", connection);
+        var parameter = new NpgsqlParameter { Value = new MemoryStream([1]) };
+        command.Parameters.Add(parameter);
+
+        await command.ExecuteNonQueryAsync();
+
+        parameter.Value = new FailingStream();
+        await Assert.ThrowsAsync<IOException>(() => command.ExecuteNonQueryAsync());
+
+        await connection.OpenAsync();
+        parameter.Value = new MemoryStream([1]);
+        Assert.That(await command.ExecuteScalarAsync(), Is.EqualTo(new byte[] { 1 }));
+    }
+
+    sealed class FailingStream() : MemoryStream([1, 2, 3])
+    {
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("Read failure");
+        public override int Read(Span<byte> buffer) => throw new IOException("Read failure");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => throw new IOException("Read failure");
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => throw new IOException("Read failure");
     }
 
     void DumpPreparedStatements(NpgsqlConnection conn)

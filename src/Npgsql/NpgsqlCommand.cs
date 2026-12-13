@@ -1534,6 +1534,17 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
             }
             catch
             {
+                // There's no reader to put the statements we started preparing back in unprepared state, so do it here
+                // (otherwise IsPreparing stays set on the batch commands, which may be reused on another connector).
+                foreach (var batchCommand in InternalBatchCommands)
+                {
+                    if (batchCommand.IsPreparing)
+                    {
+                        batchCommand.IsPreparing = false;
+                        batchCommand.PreparedStatement!.AbortPrepare();
+                    }
+                }
+
                 connector.EndUserAction();
                 throw;
             }
