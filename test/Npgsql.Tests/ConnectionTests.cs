@@ -2167,5 +2167,65 @@ CREATE TABLE record ()");
         Assert.That(postmaster.GssRequestCount, Is.EqualTo(1));
     }
 
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6467")]
+    [Description("A stalled GSS handshake fails like any other connection timeout (NpgsqlException wrapping TimeoutException). " +
+                 "GssEncryptionMode=Require and SslMode=Disable, since a retry with other encryption settings would fail with a timeout anyway.")]
+    [Platform(Include = "Win")] // Needs a GSS token without a Kerberos ticket: SSPI's Negotiate package falls back to NTLM
+    public async Task Stalled_GSS_handshake_throws_timeout_exception([Values] bool async)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Require,
+            SslMode = SslMode.Disable,
+            Timeout = 2,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString, gssResponse: EncryptionResponse.AcceptAndStall);
+        await using var dataSource = new NpgsqlDataSourceBuilder(postmaster.ConnectionString)
+            .UseNegotiateOptionsCallback(options => options.Package = "Negotiate")
+            .Build();
+        await using var conn = dataSource.CreateConnection();
+
+        var stopwatch = Stopwatch.StartNew();
+        // Task.Run so that a hanging synchronous Open() doesn't block the test itself
+        var openTask = Task.Run(() => conn.Open(async, CancellationToken.None));
+        if (await Task.WhenAny(openTask, Task.Delay(TimeSpan.FromSeconds(csb.Timeout + 10))) != openTask)
+            Assert.Fail("Open() hung");
+
+        var ex = (await Assert.ThrowsAsync<NpgsqlException>(async () => await openTask))!;
+        Assert.That(ex.InnerException, Is.TypeOf<TimeoutException>());
+        Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(csb.Timeout + 2)), "Time until Open() failed");
+        Assert.That(conn.State, Is.EqualTo(ConnectionState.Closed));
+        Assert.That(postmaster.GssRequestCount, Is.EqualTo(1));
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6467")]
+    [Description("Cancelling the token passed to OpenAsync during a stalled GSS handshake still surfaces as OperationCanceledException, " +
+                 "and isn't retried without GSS")]
+    [Platform(Include = "Win")] // Needs a GSS token without a Kerberos ticket: SSPI's Negotiate package falls back to NTLM
+    public async Task Stalled_GSS_handshake_is_cancellable()
+    {
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Prefer,
+            SslMode = SslMode.Prefer,
+            Timeout = 30,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString, gssResponse: EncryptionResponse.AcceptAndStall);
+        await using var dataSource = new NpgsqlDataSourceBuilder(postmaster.ConnectionString)
+            .UseNegotiateOptionsCallback(options => options.Package = "Negotiate")
+            .Build();
+        await using var conn = dataSource.CreateConnection();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+        var stopwatch = Stopwatch.StartNew();
+        var ex = (await Assert.ThrowsAsync(Is.InstanceOf<OperationCanceledException>(), async () => await conn.OpenAsync(cts.Token)))!;
+        Assert.That(((OperationCanceledException)ex).CancellationToken, Is.EqualTo(cts.Token));
+        Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(10)));
+        Assert.That(postmaster.GssRequestCount, Is.EqualTo(1));
+        Assert.That(postmaster.StartupMessageCount, Is.Zero);
+    }
+
     #endregion GSS encryption negotiation
 }
