@@ -2115,6 +2115,8 @@ CREATE TABLE record ()");
                  "since it's called on the same path, right before GetOutgoingBlob.")]
     public async Task Blocking_GSS_credential_acquisition_times_out([Values] bool async)
     {
+        IgnoreIfNoKerberosLibrary();
+
         var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
         {
             GssEncryptionMode = GssEncryptionMode.Prefer,
@@ -2225,6 +2227,20 @@ CREATE TABLE record ()");
         Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(10)));
         Assert.That(postmaster.GssRequestCount, Is.EqualTo(1));
         Assert.That(postmaster.StartupMessageCount, Is.Zero);
+    }
+
+    /// <summary>
+    /// Ignores the test where GSS encryption isn't attempted because .NET has no GSS-API implementation: on Linux without the Kerberos
+    /// library (libgssapi_krb5.so.2). Windows (SSPI) and macOS (GSS.framework) always have one.
+    /// </summary>
+    static void IgnoreIfNoKerberosLibrary()
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            return;
+        if (NativeLibrary.TryLoad("libgssapi_krb5.so.2", out var kerberosLibrary))
+            NativeLibrary.Free(kerberosLibrary);
+        else
+            Assert.Ignore("Needs the Kerberos library (libgssapi_krb5.so.2)");
     }
 
     #endregion GSS encryption negotiation
