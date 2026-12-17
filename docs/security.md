@@ -56,6 +56,9 @@ The default mode is `Prefer`, which allows GSS-API session encryption but does n
 > Cannot load library libgssapi_krb5.so.2: cannot open shared object file: No such file or directory
 > Npgsql internally handles this and falls back to connecting without GSSAPI, so the error is harmless. You can specify `GSS Encryption Mode=Disable` to stop Npgsql from trying to use GSSAPI and remove the error.
 
+> [!NOTE]
+> Getting GSSAPI credentials can take a long time in some environments, e.g. when the Kerberos library resolves the server's host name through a slow or unreachable DNS server, or tries to contact a KDC that doesn't answer. GSS encryption negotiation, including getting the credentials, counts towards the connection `Timeout`: if it takes longer, opening the connection fails with a timeout rather than falling back to a non-GSSAPI-encrypted connection. If you don't use GSS-API, specify `GSS Encryption Mode=Disable` to skip it.
+
 ## Encryption (SSL/TLS)
 
 As an alternative to GSS-API, you can use SSL/TLS. First, you have to set up your PostgreSQL to receive SSL/TLS connections [as described here](http://www.postgresql.org/docs/current/static/ssl-tcp.html). Once that's done, specify `SSL Mode` in your connection string as detailed below.

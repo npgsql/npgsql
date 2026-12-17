@@ -629,15 +629,13 @@ public sealed partial class NpgsqlConnector
             Package = "Kerberos"
         };
 
-        NegotiateOptionsCallback?.Invoke(clientOptions);
-
         // The handshake below reads and writes the stream directly, bypassing the buffers' timeouts.
         // Sync calls are bounded by the socket timeouts (set by CheckAndApply), async ones by this token.
         using var timeoutCts = async && timeout.IsSet ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
         timeoutCts?.CancelAfter(timeout.CheckAndGetTimeLeft());
         var handshakeToken = timeoutCts?.Token ?? cancellationToken;
 
-        var authentication = new NegotiateAuthentication(clientOptions);
+        NegotiateAuthentication? authentication = null;
 
         try
         {
@@ -646,7 +644,7 @@ public sealed partial class NpgsqlConnector
 
             try
             {
-                data = authentication.GetOutgoingBlob(ReadOnlySpan<byte>.Empty, out statusCode)!;
+                (authentication, data, statusCode) = await GetInitialGssToken(clientOptions, timeout, async, cancellationToken).ConfigureAwait(false);
             }
             catch (TypeInitializationException)
             {
@@ -781,6 +779,57 @@ public sealed partial class NpgsqlConnector
         finally
         {
             authentication?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Calls <see cref="NegotiateOptionsCallback"/>, creates the <see cref="NegotiateAuthentication"/> and gets the initial GSS token.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="NegotiateAuthentication.GetOutgoingBlob(ReadOnlySpan{byte}, out NegotiateAuthenticationStatusCode)"/> is synchronous
+    /// and doesn't observe any timeout or cancellation, and getting the initial token can block for a long time, e.g. while the Kerberos
+    /// library resolves the target host name or contacts a KDC (#6467). So it runs on the thread pool and is abandoned when the timeout
+    /// expires or the open is cancelled. An abandoned <see cref="NegotiateAuthentication"/> is disposed once the call returns.
+    /// </remarks>
+    async ValueTask<(NegotiateAuthentication Authentication, byte[] Data, NegotiateAuthenticationStatusCode StatusCode)> GetInitialGssToken(
+        NegotiateAuthenticationClientOptions clientOptions, NpgsqlTimeout timeout, bool async, CancellationToken cancellationToken)
+    {
+        if (!timeout.IsSet && !cancellationToken.CanBeCanceled)
+            return GetToken();
+
+        var timeLeft = timeout.IsSet ? timeout.CheckAndGetTimeLeft() : Timeout.InfiniteTimeSpan;
+        var task = Task.Run(GetToken, CancellationToken.None);
+        try
+        {
+            var waitTask = task.WaitAsync(timeLeft, cancellationToken);
+            return async ? await waitTask.ConfigureAwait(false) : waitTask.GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+        {
+            _ = task.ContinueWith(static t =>
+            {
+                if (t.IsCompletedSuccessfully)
+                    t.Result.Authentication.Dispose();
+                else
+                    _ = t.Exception; // Observe it
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
+        }
+
+        (NegotiateAuthentication Authentication, byte[] Data, NegotiateAuthenticationStatusCode StatusCode) GetToken()
+        {
+            NegotiateOptionsCallback?.Invoke(clientOptions);
+            var authentication = new NegotiateAuthentication(clientOptions);
+            try
+            {
+                var data = authentication.GetOutgoingBlob(ReadOnlySpan<byte>.Empty, out var statusCode)!;
+                return (authentication, data, statusCode);
+            }
+            catch
+            {
+                authentication.Dispose();
+                throw;
+            }
         }
     }
 
