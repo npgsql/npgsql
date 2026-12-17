@@ -605,7 +605,7 @@ public sealed partial class NpgsqlConnector
         }
     }
 
-    internal async ValueTask<GssEncryptionResult> GSSEncrypt(bool async, bool isRequired, CancellationToken cancellationToken)
+    internal async ValueTask<GssEncryptionResult> GSSEncrypt(bool async, bool isRequired, NpgsqlTimeout timeout, CancellationToken cancellationToken)
     {
         // There's no kerberos library installed, so no point in going further
         if (!hasKerberosLibrary)
@@ -630,6 +630,12 @@ public sealed partial class NpgsqlConnector
         };
 
         NegotiateOptionsCallback?.Invoke(clientOptions);
+
+        // The handshake below reads and writes the stream directly, bypassing the buffers' timeouts.
+        // Sync calls are bounded by the socket timeouts (set by CheckAndApply), async ones by this token.
+        using var timeoutCts = async && timeout.IsSet ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        timeoutCts?.CancelAfter(timeout.CheckAndGetTimeLeft());
+        var handshakeToken = timeoutCts?.Token ?? cancellationToken;
 
         var authentication = new NegotiateAuthentication(clientOptions);
 
@@ -664,6 +670,8 @@ public sealed partial class NpgsqlConnector
                 return GssEncryptionResult.GetCredentialFailure;
             }
 
+            timeout.CheckAndApply(this);
+
             WriteGSSEncryptRequest();
             await Flush(async, cancellationToken).ConfigureAwait(false);
 
@@ -692,12 +700,12 @@ public sealed partial class NpgsqlConnector
 
             var lengthBuffer = new byte[4];
 
-            await WriteGssEncryptMessage(async, data, lengthBuffer, cancellationToken).ConfigureAwait(false);
+            await WriteGssEncryptMessage(async, data, lengthBuffer, handshakeToken).ConfigureAwait(false);
 
             while (true)
             {
                 if (async)
-                    await _stream.ReadExactlyAsync(lengthBuffer, cancellationToken).ConfigureAwait(false);
+                    await _stream.ReadExactlyAsync(lengthBuffer, handshakeToken).ConfigureAwait(false);
                 else
                     _stream.ReadExactly(lengthBuffer);
 
@@ -707,7 +715,7 @@ public sealed partial class NpgsqlConnector
 
                 var buffer = ArrayPool<byte>.Shared.Rent(messageLength);
                 if (async)
-                    await _stream.ReadExactlyAsync(buffer.AsMemory(0, messageLength), cancellationToken).ConfigureAwait(false);
+                    await _stream.ReadExactlyAsync(buffer.AsMemory(0, messageLength), handshakeToken).ConfigureAwait(false);
                 else
                     _stream.ReadExactly(buffer.AsSpan(0, messageLength));
 
@@ -727,7 +735,7 @@ public sealed partial class NpgsqlConnector
                     break;
                 }
 
-                await WriteGssEncryptMessage(async, data, lengthBuffer, cancellationToken).ConfigureAwait(false);
+                await WriteGssEncryptMessage(async, data, lengthBuffer, handshakeToken).ConfigureAwait(false);
             }
 
             _stream = new GSSStream(_stream, authentication);
@@ -756,6 +764,15 @@ public sealed partial class NpgsqlConnector
                     _stream.Flush();
                 }
             }
+        }
+        catch (OperationCanceledException) when (timeoutCts is { IsCancellationRequested: true })
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new NpgsqlException("Exception while performing GSS encryption", new TimeoutException("Timeout during GSS encryption"));
+        }
+        catch (IOException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut })
+        {
+            throw new NpgsqlException("Exception while performing GSS encryption", new TimeoutException("Timeout during GSS encryption", e));
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -942,7 +959,7 @@ public sealed partial class NpgsqlConnector
 
     async Task SetupEncryption(SslMode sslMode, GssEncryptionMode gssEncryptionMode, NpgsqlTimeout timeout, bool async, CancellationToken cancellationToken)
     {
-        var gssEncryptResult = await TryNegotiateGssEncryption(gssEncryptionMode, async, cancellationToken).ConfigureAwait(false);
+        var gssEncryptResult = await TryNegotiateGssEncryption(gssEncryptionMode, timeout, async, cancellationToken).ConfigureAwait(false);
         if (gssEncryptResult == GssEncryptionResult.Success)
             return;
 
@@ -1007,7 +1024,7 @@ public sealed partial class NpgsqlConnector
         }
     }
 
-    async ValueTask<GssEncryptionResult> TryNegotiateGssEncryption(GssEncryptionMode gssEncryptionMode, bool async, CancellationToken cancellationToken)
+    async ValueTask<GssEncryptionResult> TryNegotiateGssEncryption(GssEncryptionMode gssEncryptionMode, NpgsqlTimeout timeout, bool async, CancellationToken cancellationToken)
     {
         // GetCredentialFailure is essentially a nop (since we didn't send anything over the wire)
         // So we can proceed further as if gss encryption wasn't even attempted
@@ -1027,7 +1044,7 @@ public sealed partial class NpgsqlConnector
             throw new NpgsqlException("GSS encryption isn't supported over unix socket");
         }
 
-        return await DataSource.IntegratedSecurityHandler.GSSEncrypt(async, gssEncryptionMode == GssEncryptionMode.Require, this, cancellationToken)
+        return await DataSource.IntegratedSecurityHandler.GSSEncrypt(async, gssEncryptionMode == GssEncryptionMode.Require, this, timeout, cancellationToken)
             .ConfigureAwait(false);
     }
 
