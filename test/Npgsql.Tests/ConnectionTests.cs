@@ -2229,6 +2229,67 @@ CREATE TABLE record ()");
         Assert.That(postmaster.StartupMessageCount, Is.Zero);
     }
 
+    [Test]
+    [Description("On Windows, creating the NegotiateAuthentication throws Win32Exception (SEC_E_NO_CREDENTIALS) in processes without " +
+                 "Kerberos credentials, e.g. running as SYSTEM or NETWORK SERVICE. Nothing has been sent yet, so with Prefer the open " +
+                 "goes on without GSS encryption on the same connection instead of reconnecting. A NegotiateOptionsCallback that throws " +
+                 "stands in for it, since it's called on the same path, right before the NegotiateAuthentication is created.")]
+    public async Task GSS_credential_failure_falls_back_on_same_connection([Values] bool async)
+    {
+        IgnoreIfNoKerberosLibrary();
+
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Prefer,
+            SslMode = SslMode.Disable,
+            Timeout = 5,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString);
+        var callbackCalled = false;
+        await using var dataSource = new NpgsqlDataSourceBuilder(postmaster.ConnectionString)
+            .UseNegotiateOptionsCallback(_ =>
+            {
+                callbackCalled = true;
+                throw new System.ComponentModel.Win32Exception(unchecked((int)0x8009030E), "No credentials are available in the security package");
+            })
+            .Build();
+        await using var conn = dataSource.CreateConnection();
+
+        await conn.Open(async, CancellationToken.None);
+
+        Assert.That(callbackCalled, "GSS encryption wasn't attempted");
+        Assert.That(postmaster.ConnectionCount, Is.EqualTo(1));
+        Assert.That(postmaster.GssRequestCount, Is.Zero);
+        Assert.That(postmaster.StartupMessageCount, Is.EqualTo(1));
+    }
+
+    [Test]
+    [Description("With GssEncryptionMode=Require, failing to get GSS credentials still fails the open with the underlying error")]
+    public async Task GSS_credential_failure_with_require_throws([Values] bool async)
+    {
+        IgnoreIfNoKerberosLibrary();
+
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Require,
+            SslMode = SslMode.Disable,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString);
+        var credentialException = new System.ComponentModel.Win32Exception(unchecked((int)0x8009030E), "No credentials are available in the security package");
+        await using var dataSource = new NpgsqlDataSourceBuilder(postmaster.ConnectionString)
+            .UseNegotiateOptionsCallback(_ => throw credentialException)
+            .Build();
+        await using var conn = dataSource.CreateConnection();
+
+        var ex = (await Assert.ThrowsAsync<NpgsqlException>(async () => await conn.Open(async, CancellationToken.None)))!;
+        Assert.That(ex.InnerException, Is.SameAs(credentialException));
+        Assert.That(conn.State, Is.EqualTo(ConnectionState.Closed));
+        Assert.That(postmaster.GssRequestCount, Is.Zero);
+        Assert.That(postmaster.StartupMessageCount, Is.Zero);
+    }
+
     /// <summary>
     /// Ignores the test where GSS encryption isn't attempted because .NET has no GSS-API implementation: on Linux without the Kerberos
     /// library (libgssapi_krb5.so.2). Windows (SSPI) and macOS (GSS.framework) always have one.

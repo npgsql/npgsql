@@ -71,6 +71,13 @@ class PgPostmasterMock : IAsyncDisposable
         set => _state = value;
     }
 
+    int _connectionCount;
+
+    /// <summary>
+    /// The number of TCP connections accepted, cancellation requests included.
+    /// </summary>
+    internal int ConnectionCount => Volatile.Read(ref _connectionCount);
+
     internal static PgPostmasterMock Start(
         string? connectionString = null,
         bool completeCancellationImmediately = true,
@@ -177,6 +184,7 @@ class PgPostmasterMock : IAsyncDisposable
     async Task<ServerOrCancellationRequest> Accept(bool completeCancellationImmediately)
     {
         var clientSocket = await _socket.AcceptAsync();
+        Interlocked.Increment(ref _connectionCount);
 
         var stream = new NetworkStream(clientSocket, true);
         var readBuffer = new NpgsqlReadBuffer(null!, stream, clientSocket, ReadBufferSize, Encoding,
