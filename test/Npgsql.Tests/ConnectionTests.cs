@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -1895,6 +1896,65 @@ CREATE TABLE record ()");
     }
 
     #endregion Require auth
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6416")]
+    [Description("Without libgssapi_krb5.so.2, opens continue without GSS encryption, and it's attempted at most once per process.")]
+    [Platform(Include = "Linux")] // Windows and macOS always have a GSS implementation
+    public async Task Missing_Kerberos_library_is_detected_once([Values] bool async)
+    {
+        // Skipped if the library is installed, as on CI. To run it, build the tests, then this from the repository root, and set
+        // NPGSQL_TEST_DB:
+        //
+        //     FROM mcr.microsoft.com/dotnet/sdk:11.0-alpine
+        //     WORKDIR /tests
+        //     COPY test/Npgsql.Tests/bin/Debug/net11.0 .
+        //     ENTRYPOINT ["dotnet", "test", "Npgsql.Tests.dll", "--filter", "Name~Missing_Kerberos_library"]
+        if (NativeLibrary.TryLoad("libgssapi_krb5.so.2", out var kerberosLibrary))
+        {
+            NativeLibrary.Free(kerberosLibrary);
+            Assert.Ignore("Needs a machine without the Kerberos library (libgssapi_krb5.so.2)");
+        }
+
+        const int opens = 5;
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Prefer,
+            SslMode = SslMode.Prefer,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString);
+        // Called on every GSS encryption attempt, right before GetOutgoingBlob
+        var gssAttempts = 0;
+        await using var dataSource = postmaster.CreateDataSource(builder =>
+            builder.UseNegotiateOptionsCallback(_ => Interlocked.Increment(ref gssAttempts)));
+
+        var gssTypeInitializationExceptions = 0;
+        EventHandler<FirstChanceExceptionEventArgs> onFirstChanceException = (_, e) =>
+        {
+            if (e.Exception is TypeInitializationException { TypeName: var typeName } && typeName.EndsWith("NetSecurityNative", StringComparison.Ordinal))
+                Interlocked.Increment(ref gssTypeInitializationExceptions);
+        };
+        AppDomain.CurrentDomain.FirstChanceException += onFirstChanceException;
+        try
+        {
+            for (var i = 0; i < opens; i++)
+            {
+                await using var conn = dataSource.CreateConnection();
+                await conn.Open(async, CancellationToken.None);
+                Assert.That(conn.Connector!.IsGssEncrypted, Is.False);
+            }
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= onFirstChanceException;
+        }
+
+        Assert.That(postmaster.StartupMessageCount, Is.EqualTo(opens), "Number of login attempts");
+        Assert.That(postmaster.GssRequestCount, Is.Zero, "Number of GSSENCRequests");
+        // Zero if an earlier open in this process already detected the missing library
+        Assert.That(gssAttempts, Is.LessThanOrEqualTo(1), "Number of GSS encryption attempts");
+        Assert.That(gssTypeInitializationExceptions, Is.LessThanOrEqualTo(1), "Number of TypeInitializationExceptions from the GSS API");
+    }
 
     [Test]
     [NonParallelizable] // Modifies global database info factories
