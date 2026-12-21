@@ -336,6 +336,106 @@ public class ConnectionTests : TestBase
         );
     }
 
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6524")]
+    public async Task Stalled_TLS_handshake_times_out(
+        [Values(SslMode.Prefer, SslMode.Require)] SslMode sslMode,
+        [Values] bool async)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Disable,
+            SslMode = sslMode,
+            Timeout = 2,
+            Pooling = false
+        };
+        // The server agrees to TLS (S) and then never sends a ServerHello
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString, sslResponse: EncryptionResponse.AcceptAndStall);
+        await using var conn = new NpgsqlConnection(postmaster.ConnectionString);
+
+        await AssertOpenFailsWithinTimeout(conn, csb.Timeout, async);
+        Assert.That(postmaster.SslRequestCount, Is.EqualTo(1));
+        Assert.That(postmaster.StartupMessageCount, Is.Zero);
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6524")]
+    [Description("A stalled TLS handshake fails like any other connection timeout (NpgsqlException wrapping TimeoutException), " +
+                 "with both the SSLRequest negotiation and direct SSL")]
+    public async Task Stalled_TLS_handshake_throws_timeout_exception(
+        [Values(SslNegotiation.Postgres, SslNegotiation.Direct)] SslNegotiation sslNegotiation,
+        [Values] bool async)
+    {
+        // A server that accepts the connection, agrees to TLS (S) when asked with an SSLRequest, and then never sends a ServerHello
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var acceptTask = Task.Run(async () =>
+        {
+            var client = await listener.AcceptTcpClientAsync();
+            if (sslNegotiation == SslNegotiation.Postgres)
+            {
+                var stream = client.GetStream();
+                await stream.ReadExactlyAsync(new byte[8]);
+                stream.WriteByte((byte)'S');
+            }
+            return client;
+        });
+
+        try
+        {
+            var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+            {
+                Host = IPAddress.Loopback.ToString(),
+                Port = ((IPEndPoint)listener.LocalEndpoint).Port,
+                GssEncryptionMode = GssEncryptionMode.Disable,
+                SslMode = SslMode.Require,
+                SslNegotiation = sslNegotiation,
+                Timeout = 2,
+                Pooling = false
+            };
+            await using var conn = new NpgsqlConnection(csb.ConnectionString);
+
+            var stopwatch = Stopwatch.StartNew();
+            // Task.Run so that a hanging synchronous Open() doesn't block the test itself
+            var openTask = Task.Run(() => conn.Open(async, CancellationToken.None));
+            if (await Task.WhenAny(openTask, Task.Delay(TimeSpan.FromSeconds(csb.Timeout + 10))) != openTask)
+                Assert.Fail("Open() hung");
+
+            var ex = (await Assert.ThrowsAsync<NpgsqlException>(async () => await openTask))!;
+            Assert.That(ex.InnerException, Is.TypeOf<TimeoutException>());
+            Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(csb.Timeout + 2)), "Time until Open() failed");
+            Assert.That(conn.State, Is.EqualTo(ConnectionState.Closed));
+        }
+        finally
+        {
+            listener.Stop();
+            if (acceptTask.IsCompletedSuccessfully)
+                acceptTask.Result.Dispose();
+        }
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6524")]
+    [Description("Cancelling the token passed to OpenAsync during a stalled TLS handshake still surfaces as OperationCanceledException, " +
+                 "and isn't retried without SSL")]
+    public async Task Stalled_TLS_handshake_is_cancellable([Values(SslMode.Prefer, SslMode.Require)] SslMode sslMode)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Disable,
+            SslMode = sslMode,
+            Timeout = 30,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString, sslResponse: EncryptionResponse.AcceptAndStall);
+        await using var conn = new NpgsqlConnection(postmaster.ConnectionString);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+        var stopwatch = Stopwatch.StartNew();
+        var ex = (await Assert.ThrowsAsync(Is.InstanceOf<OperationCanceledException>(), async () => await conn.OpenAsync(cts.Token)))!;
+        Assert.That(((OperationCanceledException)ex).CancellationToken, Is.EqualTo(cts.Token));
+        Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(10)));
+        Assert.That(postmaster.SslRequestCount, Is.EqualTo(1));
+        Assert.That(postmaster.StartupMessageCount, Is.Zero);
+    }
+
     #endregion
 
     #region Client Encoding

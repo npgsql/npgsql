@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq;
@@ -435,6 +436,23 @@ CREATE TABLE {tableName} ({columns});");
             : null;
 
         Assert.That(value, Is.Null, $@"Found logging state (""{key}"", {value}");
+    }
+
+    /// <summary>
+    /// Asserts that opening <paramref name="conn"/> fails within its <c>Timeout</c> (plus some leeway), rather than hanging.
+    /// </summary>
+    internal static async Task AssertOpenFailsWithinTimeout(NpgsqlConnection conn, int timeoutSeconds, bool async)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        // Task.Run so that a hanging synchronous Open() doesn't block the test itself
+        var openTask = Task.Run(() => conn.Open(async, CancellationToken.None));
+        var guard = TimeSpan.FromSeconds(timeoutSeconds + 10);
+
+        if (await Task.WhenAny(openTask, Task.Delay(guard)) != openTask)
+            Assert.Fail($"Open() hadn't completed after {guard.TotalSeconds} seconds (Timeout={timeoutSeconds})");
+
+        await Assert.ThrowsAsync(Is.InstanceOf<NpgsqlException>().Or.InstanceOf<TimeoutException>(), async () => await openTask);
+        Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(timeoutSeconds + 2)), "Time until Open() failed");
     }
 }
 

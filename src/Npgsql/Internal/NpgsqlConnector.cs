@@ -1169,6 +1169,11 @@ public sealed partial class NpgsqlConnector
 
             timeout.CheckAndApply(this);
 
+            // SslStream reads from the socket directly, bypassing the read buffer's timeout.
+            // Sync reads are bounded by the socket's ReceiveTimeout (set by CheckAndApply), async ones by this token.
+            using var timeoutCts = async && timeout.IsSet ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+            timeoutCts?.CancelAfter(timeout.CheckAndGetTimeLeft());
+
             var sslStream = new SslStream(_stream, leaveInnerStreamOpen: false);
 
             var sslStreamOptions = new SslClientAuthenticationOptions
@@ -1203,12 +1208,21 @@ public sealed partial class NpgsqlConnector
             try
             {
                 if (async)
-                    await sslStream.AuthenticateAsClientAsync(sslStreamOptions, cancellationToken).ConfigureAwait(false);
+                    await sslStream.AuthenticateAsClientAsync(sslStreamOptions, timeoutCts?.Token ?? cancellationToken).ConfigureAwait(false);
                 else
                     sslStream.AuthenticateAsClient(sslStreamOptions);
 
                 _stream = sslStream;
                 sslStream = null;
+            }
+            catch (OperationCanceledException) when (timeoutCts is { IsCancellationRequested: true })
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new NpgsqlException("Exception while performing SSL handshake", new TimeoutException("Timeout during SSL handshake"));
+            }
+            catch (IOException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut })
+            {
+                throw new NpgsqlException("Exception while performing SSL handshake", new TimeoutException("Timeout during SSL handshake", e));
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {

@@ -73,6 +73,9 @@ VerifyFull          | Yes                      | Yes                          | 
 
 The default mode is `Prefer`, which allows SSL but does not require it, and does not validate certificates.
 
+> [!NOTE]
+> The SSL/TLS handshake counts towards the connection `Timeout`. If the server agrees to SSL but doesn't complete the handshake in time, opening the connection fails with an `NpgsqlException` wrapping a `TimeoutException`, as for other connection timeouts.
+
 ### SSL Negotiation
 
 Starting with Npgsql 9.0, you can control how SSL encryption is negotiated while connecting to PostgreSQL via the `SSL Negotiation` connection string parameter, or via the `PGSSLNEGOTIATION` environment variable. In the default `postgres` mode, the client first asks the server if SSL is supported. In `direct` mode, the client starts the standard SSL handshake directly after establishing the TCP/IP connection.
