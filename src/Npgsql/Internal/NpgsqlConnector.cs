@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Data;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -655,6 +656,15 @@ public sealed partial class NpgsqlConnector
                 if (isRequired)
                     throw new NpgsqlException("Unable to load native library to negotiate GSS encryption");
 
+                return GssEncryptionResult.GetCredentialFailure;
+            }
+            catch (Win32Exception e) when (!isRequired)
+            {
+                // On Windows, creating the NegotiateAuthentication throws SEC_E_NO_CREDENTIALS when the process has no Kerberos
+                // credentials, e.g. when running as SYSTEM or NETWORK SERVICE. Nothing has been sent yet, so treat it like any other
+                // failure to get credentials: carry on without GSS encryption on this connection, rather than failing it and
+                // reconnecting without GSS encryption.
+                ConnectionLogger.LogTrace(e, "Unable to get GSS credentials, continuing without GSS encryption");
                 return GssEncryptionResult.GetCredentialFailure;
             }
 
