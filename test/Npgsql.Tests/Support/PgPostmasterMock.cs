@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Npgsql.Internal;
@@ -30,10 +32,32 @@ class PgPostmasterMock : IAsyncDisposable
     readonly bool _completeCancellationImmediately;
     readonly string? _startupErrorCode;
     readonly bool _breakOnGssEncryptionRequest;
+    readonly EncryptionResponse _sslResponse;
+    readonly EncryptionResponse _gssResponse;
     readonly string _serverVersion;
+    readonly List<Stream> _stalledStreams = [];
+
+    int _gssRequestCount;
+    int _sslRequestCount;
+    int _startupMessageCount;
 
     ChannelWriter<Task<ServerOrCancellationRequest>> _pendingRequestsWriter { get; }
     ChannelReader<Task<ServerOrCancellationRequest>> _pendingRequestsReader { get; }
+
+    /// <summary>
+    /// The number of GSSENCRequest messages received.
+    /// </summary>
+    internal int GssRequestCount => Volatile.Read(ref _gssRequestCount);
+
+    /// <summary>
+    /// The number of SSLRequest messages received.
+    /// </summary>
+    internal int SslRequestCount => Volatile.Read(ref _sslRequestCount);
+
+    /// <summary>
+    /// The number of startup messages received, i.e. the number of login attempts (cancellation requests excluded).
+    /// </summary>
+    internal int StartupMessageCount => Volatile.Read(ref _startupMessageCount);
 
     internal string ConnectionString { get; }
     internal string Host { get; }
@@ -53,10 +77,13 @@ class PgPostmasterMock : IAsyncDisposable
         MockState state = MockState.MultipleHostsDisabled,
         string? startupErrorCode = null,
         bool breakOnGssEncryptionRequest = false,
-        string serverVersion = PgServerMock.DefaultServerVersion)
+        string serverVersion = PgServerMock.DefaultServerVersion,
+        EncryptionResponse sslResponse = EncryptionResponse.Decline,
+        EncryptionResponse gssResponse = EncryptionResponse.Decline)
     {
         var mock = new PgPostmasterMock(
-            connectionString, completeCancellationImmediately, state, startupErrorCode, breakOnGssEncryptionRequest, serverVersion);
+            connectionString, completeCancellationImmediately, state, startupErrorCode, breakOnGssEncryptionRequest, serverVersion,
+            sslResponse, gssResponse);
         mock.AcceptClients();
         return mock;
     }
@@ -67,7 +94,9 @@ class PgPostmasterMock : IAsyncDisposable
         MockState state = MockState.MultipleHostsDisabled,
         string? startupErrorCode = null,
         bool breakOnGssEncryptionRequest = false,
-        string serverVersion = PgServerMock.DefaultServerVersion)
+        string serverVersion = PgServerMock.DefaultServerVersion,
+        EncryptionResponse sslResponse = EncryptionResponse.Decline,
+        EncryptionResponse gssResponse = EncryptionResponse.Decline)
     {
         var pendingRequestsChannel = Channel.CreateUnbounded<Task<ServerOrCancellationRequest>>();
         _pendingRequestsReader = pendingRequestsChannel.Reader;
@@ -79,6 +108,8 @@ class PgPostmasterMock : IAsyncDisposable
         State = state;
         _startupErrorCode = startupErrorCode;
         _breakOnGssEncryptionRequest = breakOnGssEncryptionRequest;
+        _sslResponse = sslResponse;
+        _gssResponse = gssResponse;
         _serverVersion = serverVersion;
 
         _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -160,6 +191,8 @@ class PgPostmasterMock : IAsyncDisposable
         var request = readBuffer.ReadInt32();
         if (request == GssRequest)
         {
+            Interlocked.Increment(ref _gssRequestCount);
+
             if (_breakOnGssEncryptionRequest)
             {
                 readBuffer.Dispose();
@@ -167,6 +200,9 @@ class PgPostmasterMock : IAsyncDisposable
                 await stream.DisposeAsync();
                 return default;
             }
+
+            if (_gssResponse != EncryptionResponse.Decline)
+                return await RespondToEncryptionRequest(_gssResponse, (byte)'G', stream, writeBuffer);
 
             writeBuffer.WriteByte((byte)'N');
             await writeBuffer.Flush(async: true);
@@ -179,6 +215,11 @@ class PgPostmasterMock : IAsyncDisposable
 
         if (request == SslRequest)
         {
+            Interlocked.Increment(ref _sslRequestCount);
+
+            if (_sslResponse != EncryptionResponse.Decline)
+                return await RespondToEncryptionRequest(_sslResponse, (byte)'S', stream, writeBuffer);
+
             writeBuffer.WriteByte((byte)'N');
             await writeBuffer.Flush(async: true);
 
@@ -200,10 +241,25 @@ class PgPostmasterMock : IAsyncDisposable
         }
 
         // This is not a cancellation, "spawn" a new server
+        Interlocked.Increment(ref _startupMessageCount);
         readBuffer.ReadPosition -= 8;
         var server = new PgServerMock(stream, readBuffer, writeBuffer, ++_processIdCounter);
         _allServers.Add(server);
         return new ServerOrCancellationRequest(server);
+    }
+
+    async Task<ServerOrCancellationRequest> RespondToEncryptionRequest(
+        EncryptionResponse response, byte acceptByte, NetworkStream stream, NpgsqlWriteBuffer writeBuffer)
+    {
+        if (response != EncryptionResponse.AcceptAndStall)
+            throw new ArgumentOutOfRangeException(nameof(response), response, null);
+
+        // Agree to encrypt, then never take part in the handshake (and never close the connection)
+        writeBuffer.WriteByte(acceptByte);
+        await writeBuffer.Flush(async: true);
+        lock (_stalledStreams)
+            _stalledStreams.Add(stream);
+        return default;
     }
 
     internal async Task<PgServerMock> AcceptServer(bool completeCancellationImmediately = true)
@@ -265,6 +321,12 @@ class PgPostmasterMock : IAsyncDisposable
         // Destroy all servers created by this postmaster
         foreach (var server in _allServers)
             server.Dispose();
+
+        Stream[] stalledStreams;
+        lock (_stalledStreams)
+            stalledStreams = _stalledStreams.ToArray();
+        foreach (var stream in stalledStreams)
+            await stream.DisposeAsync();
     }
 
     internal readonly struct ServerOrCancellationRequest
@@ -284,6 +346,17 @@ class PgPostmasterMock : IAsyncDisposable
         internal PgServerMock? Server { get; }
         internal PgCancellationRequest? CancellationRequest { get; }
     }
+}
+
+/// <summary>
+/// How <see cref="PgPostmasterMock"/> answers an SSLRequest or GSSENCRequest.
+/// </summary>
+public enum EncryptionResponse
+{
+    /// <summary>Answer <c>N</c>: the server doesn't support the encryption, the client continues unencrypted.</summary>
+    Decline = 0,
+    /// <summary>Answer <c>S</c> (or <c>G</c>), then never take part in the TLS (or GSS) handshake.</summary>
+    AcceptAndStall = 1
 }
 
 public enum MockState
