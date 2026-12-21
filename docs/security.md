@@ -55,6 +55,11 @@ The default mode is `Prefer`, which allows GSS-API session encryption but does n
 > Some Linux environments do not have Kerberos installed; since Npgsql 10.0 defaults to `Prefer`, it will attempt to get GSSAPI credentials, and may generate an error such as the following:
 > Cannot load library libgssapi_krb5.so.2: cannot open shared object file: No such file or directory
 > Npgsql internally handles this and falls back to connecting without GSSAPI, so the error is harmless. You can specify `GSS Encryption Mode=Disable` to stop Npgsql from trying to use GSSAPI and remove the error.
+>
+> Likewise on Windows, processes without Kerberos credentials, such as services running as SYSTEM or NETWORK SERVICE on a machine that isn't joined to a domain, fail to get GSSAPI credentials ("No credentials are available in the security package"). Npgsql falls back to a non-GSSAPI-encrypted connection on the same TCP connection.
+
+> [!NOTE]
+> Getting GSSAPI credentials can take a long time in some environments, e.g. when the Kerberos library resolves the server's host name through a slow or unreachable DNS server, or tries to contact a KDC that doesn't answer. GSS encryption negotiation, including getting the credentials, counts towards the connection `Timeout`: if it takes longer, opening the connection fails with a timeout rather than falling back to a non-GSSAPI-encrypted connection. If you don't use GSS-API, specify `GSS Encryption Mode=Disable` to skip it.
 
 ## Encryption (SSL/TLS)
 

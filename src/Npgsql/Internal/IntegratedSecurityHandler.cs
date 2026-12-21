@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Npgsql.Properties;
+using Npgsql.Util;
 
 namespace Npgsql.Internal;
 
@@ -19,7 +20,7 @@ class IntegratedSecurityHandler
     public virtual ValueTask NegotiateAuthentication(bool async, bool isKerberos, NpgsqlConnector connector, CancellationToken cancellationToken)
         => throw new NotSupportedException(string.Format(NpgsqlStrings.IntegratedSecurityDisabled, nameof(NpgsqlSlimDataSourceBuilder.EnableIntegratedSecurity)));
 
-    public virtual ValueTask<GssEncryptionResult> GSSEncrypt(bool async, bool isRequired, NpgsqlConnector connector, CancellationToken cancellationToken)
+    public virtual ValueTask<GssEncryptionResult> GSSEncrypt(bool async, bool isRequired, NpgsqlConnector connector, NpgsqlTimeout timeout, CancellationToken cancellationToken)
         => throw new NotSupportedException(string.Format(NpgsqlStrings.IntegratedSecurityDisabled, nameof(NpgsqlSlimDataSourceBuilder.EnableIntegratedSecurity)));
 }
 
@@ -33,6 +34,6 @@ sealed class RealIntegratedSecurityHandler : IntegratedSecurityHandler
     public override ValueTask NegotiateAuthentication(bool async, bool isKerberos, NpgsqlConnector connector, CancellationToken cancellationToken)
         => connector.AuthenticateGSS(async, isKerberos, cancellationToken);
 
-    public override ValueTask<GssEncryptionResult> GSSEncrypt(bool async, bool isRequired, NpgsqlConnector connector, CancellationToken cancellationToken)
-        => connector.GSSEncrypt(async, isRequired, cancellationToken);
+    public override ValueTask<GssEncryptionResult> GSSEncrypt(bool async, bool isRequired, NpgsqlConnector connector, NpgsqlTimeout timeout, CancellationToken cancellationToken)
+        => connector.GSSEncrypt(async, isRequired, timeout, cancellationToken);
 }
