@@ -2106,4 +2106,66 @@ CREATE TABLE record ()");
     }
 
     #endregion Logging tests
+
+    #region GSS encryption negotiation
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6467")]
+    [Description("Acquiring the initial GSS token (NegotiateAuthentication.GetOutgoingBlob) can block, e.g. while the Kerberos library " +
+                 "looks for a KDC. The open must still fail within Timeout. A NegotiateOptionsCallback that blocks stands in for it, " +
+                 "since it's called on the same path, right before GetOutgoingBlob.")]
+    public async Task Blocking_GSS_credential_acquisition_times_out([Values] bool async)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Prefer,
+            SslMode = SslMode.Prefer,
+            Timeout = 2,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString);
+        using var unblock = new ManualResetEventSlim();
+        var callbackCalled = false;
+        await using var dataSource = new NpgsqlDataSourceBuilder(postmaster.ConnectionString)
+            .UseNegotiateOptionsCallback(_ =>
+            {
+                callbackCalled = true;
+                unblock.Wait(TimeSpan.FromSeconds(60));
+            })
+            .Build();
+        await using var conn = dataSource.CreateConnection();
+
+        try
+        {
+            await AssertOpenFailsWithinTimeout(conn, csb.Timeout, async);
+            Assert.That(callbackCalled, "GSS encryption wasn't attempted");
+        }
+        finally
+        {
+            unblock.Set();
+        }
+    }
+
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6467")]
+    [Description("The server agrees to GSS encryption (G) and then never answers the client's first token")]
+    [Platform(Include = "Win")] // Needs a GSS token without a Kerberos ticket: SSPI's Negotiate package falls back to NTLM
+    public async Task Stalled_GSS_handshake_times_out([Values] bool async)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            GssEncryptionMode = GssEncryptionMode.Prefer,
+            SslMode = SslMode.Prefer,
+            Timeout = 2,
+            Pooling = false
+        };
+        await using var postmaster = PgPostmasterMock.Start(csb.ConnectionString, gssResponse: EncryptionResponse.AcceptAndStall);
+        await using var dataSource = new NpgsqlDataSourceBuilder(postmaster.ConnectionString)
+            .UseNegotiateOptionsCallback(options => options.Package = "Negotiate")
+            .Build();
+        await using var conn = dataSource.CreateConnection();
+
+        await AssertOpenFailsWithinTimeout(conn, csb.Timeout, async);
+        Assert.That(postmaster.GssRequestCount, Is.EqualTo(1));
+    }
+
+    #endregion GSS encryption negotiation
 }
