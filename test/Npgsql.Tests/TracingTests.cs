@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using NpgsqlTypes;
 using NUnit.Framework;
@@ -242,6 +244,84 @@ public class TracingTests(bool async) : TestBase
 
         var tags = activity.TagObjects.ToDictionary(t => t.Key, t => t.Value);
         Assert.That(tags["custom_tag"], Is.EqualTo("custom_value"));
+    }
+
+    [Test]
+    public async Task Command_activity_is_stopped_under_concurrency([Values] bool dataSourceCommand)
+    {
+        // Pool of one: every command after the first waits on the idle channel, so returning the connector
+        // hands it to the next checkout before the previous reader's dispose continuation runs. See #6818.
+        var dataSourceBuilder = CreateDataSourceBuilder();
+        dataSourceBuilder.ConnectionStringBuilder.MaxPoolSize = 1;
+        dataSourceBuilder.ConfigureTracing(o => o.EnablePhysicalOpenTracing(false));
+        await using var dataSource = dataSourceBuilder.Build();
+
+        var startedCount = 0;
+        var stoppedCount = 0;
+        var started = new ConcurrentBag<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = activity =>
+            {
+                Interlocked.Increment(ref startedCount);
+                started.Add(activity);
+            },
+            ActivityStopped = _ => Interlocked.Increment(ref stoppedCount)
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        const int iterations = 200;
+        await Parallel.ForAsync(0, iterations, new ParallelOptions { MaxDegreeOfParallelism = 16 }, async (_, ct) =>
+        {
+            if (dataSourceCommand)
+            {
+                await using var command = dataSource.CreateCommand("SELECT g FROM generate_series(1, 3) g");
+                await using var reader = async
+                    ? await command.ExecuteReaderAsync(ct)
+                    : command.ExecuteReader();
+                while (async ? await reader.ReadAsync(ct) : reader.Read())
+                { }
+            }
+            else
+            {
+                await using var connection = async
+                    ? await dataSource.OpenConnectionAsync(ct)
+                    : dataSource.OpenConnection();
+                await using var command = new NpgsqlCommand("SELECT g FROM generate_series(1, 3) g", connection);
+                await using var reader = async
+                    ? await command.ExecuteReaderAsync(ct)
+                    : command.ExecuteReader();
+                while (async ? await reader.ReadAsync(ct) : reader.Read())
+                { }
+            }
+        });
+
+        Assert.That(startedCount, Is.EqualTo(iterations));
+        Assert.That(stoppedCount, Is.EqualTo(startedCount));
+        Assert.That(started.Count(a => !a.IsStopped), Is.Zero);
+    }
+
+    [Test]
+    public async Task DataSourceCommand_error_stops_activity()
+    {
+        await using var dataSource = CreateDataSource(ds => ds.ConfigureTracing(o => o.EnablePhysicalOpenTracing(false)));
+
+        using var activityListener = StartListener(out var activities);
+
+        var exception = (await Assert.ThrowsAsync<PostgresException>(async () =>
+        {
+            await using var command = dataSource.CreateCommand("SELECT * FROM non_existing_table");
+            if (async)
+                await using (var reader = await command.ExecuteReaderAsync()) { }
+            else
+                using (var reader = command.ExecuteReader()) { }
+        }))!;
+
+        var activity = GetSingleActivity(activities, "postgresql", "postgresql", ActivityStatusCode.Error, PostgresErrorCodes.UndefinedTable);
+        Assert.That(activity.IsStopped, Is.True);
+        Assert.That(activity.TagObjects.ToDictionary(t => t.Key, t => t.Value)["db.response.status_code"], Is.EqualTo(exception.SqlState));
     }
 
     #endregion Command execution

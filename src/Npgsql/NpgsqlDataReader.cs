@@ -1032,6 +1032,10 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// </summary>
     protected override void Dispose(bool disposing)
     {
+        // Close may return our connector to the pool before this method resumes (CommandBehavior.CloseConnection,
+        // used by data source commands). A concurrent checkout reuses this reader and overwrites Command, so the
+        // activity has to be stopped on the command that started it. See #6818.
+        var command = Command;
         try
         {
             Close(connectionClosing: false, async: false, isDisposing: true).GetAwaiter().GetResult();
@@ -1051,7 +1055,7 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
         finally
         {
-            Command.TraceCommandStop();
+            command.TraceCommandStop();
         }
     }
 
@@ -1060,6 +1064,10 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// </summary>
     public override async ValueTask DisposeAsync()
     {
+        // Close may return our connector to the pool before this method resumes (CommandBehavior.CloseConnection,
+        // used by data source commands). A concurrent checkout reuses this reader and overwrites Command, so the
+        // activity has to be stopped on the command that started it. See #6818.
+        var command = Command;
         try
         {
             await Close(connectionClosing: false, async: true, isDisposing: true).ConfigureAwait(false);
@@ -1078,7 +1086,7 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
         finally
         {
-            Command.TraceCommandStop();
+            command.TraceCommandStop();
         }
     }
 
@@ -1223,6 +1231,12 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
 
         if (_behavior.HasFlag(CommandBehavior.CloseConnection) && !connectionClosing)
         {
+            // Stop before the connector is returned. Returning completes a pooled waiter inline (the idle channel
+            // has synchronous completions), and that waiter reuses this reader. Stopping afterwards would either
+            // miss this command's activity or stop the next command's, and would parent the next activity to this
+            // one and then clobber Activity.Current. See #6818.
+            Command.TraceCommandStop();
+
             Debug.Assert(_connection is not null);
             await _connection.Close(async).ConfigureAwait(false);
         }

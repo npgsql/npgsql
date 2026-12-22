@@ -1552,11 +1552,14 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
         }
         catch (Exception e)
         {
+            // Stop the activity before Cleanup, which returns the connector to the pool when
+            // CommandBehavior.CloseConnection is set. A synchronous handoff can otherwise start the next
+            // command's activity as a child of this one. See #6818.
+            TraceSetException(e);
+
             var reader = connector.CurrentReader;
             if (e is not NpgsqlOperationInProgressException && reader is not null)
                 await reader.Cleanup(async).ConfigureAwait(false);
-
-            TraceSetException(e);
 
             State = CommandState.Idle;
 
