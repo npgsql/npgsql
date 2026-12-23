@@ -39,6 +39,7 @@ interval                    | TimeSpan<sup>3</sup>       | <xref:NpgsqlTypes.Npg
 cidr                        | <xref:NpgsqlTypes.NpgsqlCidr><sup>4</sup> |
 inet                        | IPAddress                  | <xref:NpgsqlTypes.NpgsqlInet>
 macaddr                     | PhysicalAddress            |
+macaddr8                    | PhysicalAddress            |
 tsquery                     | NpgsqlTsQuery              |
 tsvector                    | NpgsqlTsVector             |
 bit(1)                      | bool                       | BitArray
@@ -114,6 +115,7 @@ interval                    | TimeSpan                                   | <xref
 cidr                        |                                            | ValueTuple\<IPAddress, int\>, IPAddress  | Cidr                  |
 inet                        | IPAddress                                  | ValueTuple\<IPAddress, int\>             | Inet                  |
 macaddr                     | PhysicalAddress                            |                                          | MacAddr               |
+macaddr8                    |                                            | PhysicalAddress                          | MacAddr8              |
 tsquery                     | NpgsqlTsQuery                              |                                          | TsQuery               |
 tsvector                    | NpgsqlTsVector                             |                                          | TsVector              |
 bit                         |                                            | bool, BitArray, string                   | Bit                   |
