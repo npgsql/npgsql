@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Transactions;
 using NpgsqlTypes;
 using NUnit.Framework;
 using static Npgsql.Tests.TestUtil;
@@ -242,6 +243,64 @@ public class TracingTests(bool async) : TestBase
 
         var tags = activity.TagObjects.ToDictionary(t => t.Key, t => t.Value);
         Assert.That(tags["custom_tag"], Is.EqualTo("custom_value"));
+    }
+
+    [Test]
+    [TestCase("foo, public", "foo")]
+    [TestCase(" \"Foo, \"\"Bar\"\"\" , public", "Foo, \"Bar\"")]
+    [TestCase("\"$user\", public", null)]
+    [TestCase("$USER, public", null)]
+    [TestCase("\"\"", null)]
+    public async Task Namespace_with_schema(string searchPath, string? expectedSchema)
+    {
+        await using var dataSource = CreateDataSource(csb => csb.SearchPath = searchPath);
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        using var activityListener = StartListener(out var activities);
+
+        await AssertNamespace(connection, activities, expectedSchema);
+    }
+
+    [Test]
+    public async Task Namespace_with_changed_schema([Values] bool enlisted, [Values] bool changeBack)
+    {
+        await using var dataSource = CreateDataSource(csb => csb.SearchPath = "foo");
+        using var scope = enlisted ? new TransactionScope(TransactionScopeAsyncFlowOption.Enabled) : null;
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        using var activityListener = StartListener(out var activities);
+
+        // The reset doesn't affect an unchanged search_path
+        await connection.CloseAsync();
+        await connection.OpenAsync();
+        await AssertNamespace(connection, activities, "foo");
+
+        await ExecuteScalar(connection, async, isBatch: false, "SET search_path TO bar");
+        await AssertNamespace(connection, activities, "bar");
+        if (changeBack)
+            await ExecuteScalar(connection, async, isBatch: false, "SET search_path TO foo");
+
+        // The reset is sent along with the first command, so the search_path is only known again for the second
+        await connection.CloseAsync();
+        await connection.OpenAsync();
+        await AssertNamespace(connection, activities, expectedSchema: null);
+        await AssertNamespace(connection, activities, "foo");
+
+        await connection.CloseAsync();
+        await connection.OpenAsync();
+        await AssertNamespace(connection, activities, "foo");
+    }
+
+    async Task AssertNamespace(NpgsqlConnection connection, List<Activity> activities, string? expectedSchema)
+    {
+        activities.Clear();
+        await ExecuteScalar(connection, async, isBatch: false, "SELECT 42");
+
+        // The search_path is only reported by PostgreSQL 18 and above
+        var expected = connection.Settings.Database;
+        if (expectedSchema is not null && connection.PostgreSqlVersion.Major >= 18)
+            expected += "|" + expectedSchema;
+        Assert.That(GetSingleActivity(activities, "postgresql").GetTagItem("db.namespace"), Is.EqualTo(expected));
     }
 
     #endregion Command execution

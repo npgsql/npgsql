@@ -31,6 +31,12 @@ For example, Zipkin visualizes traces in the following way:
 
 In this trace, the Npgsql query (to database testdb) took around 800ms, and was nested inside the application's `work1` activity, which also had another unrelated `subtask1`. This allows understanding the relationships between the different activities, and where time is being spent.
 
+## The `db.namespace` tag
+
+The `db.namespace` tag contains the database name. Starting with Npgsql 12 and PostgreSQL 18, it also contains the first schema in the `search_path` which PostgreSQL last reported for the connection, for example `mydb|myschema`. This follows the [OpenTelemetry conventions](https://opentelemetry.io/docs/specs/semconv/database/postgresql/).
+
+The schema is omitted if the `search_path` is empty, or if it starts with an empty name or `"$user"`. The default `search_path` starts with `"$user"`. The schema is also omitted for the first command after Npgsql resets a pooled connection whose `search_path` was changed.
+
 ## Configuration options
 
 > [!NOTE]

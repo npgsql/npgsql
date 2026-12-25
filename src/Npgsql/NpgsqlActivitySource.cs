@@ -95,10 +95,8 @@ static class NpgsqlActivitySource
 
         activity.SetTag("db.system.name", "postgresql");
 
-        // TODO: For now, we only set the database name, without adding the first schema in the search_path
-        // as per the PG tracing specs (https://opentelemetry.io/docs/specs/semconv/database/postgresql/).
-        // See #6336
-        activity.SetTag("db.namespace", connector.Settings.Database ?? connector.InferredUserName);
+        var dbName = connector.Settings.Database ?? connector.InferredUserName;
+        activity.SetTag("db.namespace", GetFirstSchema(connector.SearchPath ?? "") is { } schema ? $"{dbName}|{schema}" : dbName);
 
         var endPoint = connector.ConnectedEndPoint;
         Debug.Assert(endPoint is not null);
@@ -120,6 +118,23 @@ static class NpgsqlActivitySource
         // Npgsql-specific tags
         activity.SetTag("db.npgsql.data_source", connector.DataSource.Name);
         activity.SetTag("db.npgsql.connection_id", connector.Id);
+    }
+
+    static string? GetFirstSchema(string searchPath)
+    {
+        // Find the first comma outside of quotes (a doubled quote inside a quoted name toggles twice, so has no effect)
+        var inQuotes = false;
+        var end = 0;
+        for (; end < searchPath.Length && (inQuotes || searchPath[end] != ','); end++)
+            if (searchPath[end] == '"')
+                inQuotes = !inQuotes;
+
+        var schema = searchPath[..end].Trim();
+        if (schema is ['"', .. var quoted, '"'])
+            schema = quoted.Replace("\"\"", "\"");
+
+        // $user is skipped by the server if there's no schema with that name, which we can't know
+        return schema.ToLowerInvariant() is "" or "$user" ? null : schema;
     }
 
     internal static void ReceivedFirstResponse(Activity activity, NpgsqlTracingOptions tracingOptions)
