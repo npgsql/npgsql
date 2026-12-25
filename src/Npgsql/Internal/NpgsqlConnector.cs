@@ -181,6 +181,12 @@ public sealed partial class NpgsqlConnector
     readonly List<(byte[] Name, byte[] Value)> _rawParameters = [];
 
     /// <summary>
+    /// The search_path last reported by the server (PostgreSQL 18 and above only), or null if unknown.
+    /// </summary>
+    internal string? SearchPath { get; private set; }
+    bool _searchPathChanged;
+
+    /// <summary>
     /// If this connector was broken, this contains the exception that caused the break.
     /// </summary>
     volatile Exception? _breakReason;
@@ -1509,6 +1515,14 @@ public sealed partial class NpgsqlConnector
                 // TODO: There could be room for optimization here, rather than the async call(s)
                 for (; PendingPrependedResponses > 0; PendingPrependedResponses--)
                     await ReadMessageLong(async, DataRowLoadingMode.Skip, readingNotifications: false, isReadingPrependedMessage: true).ConfigureAwait(false);
+
+                // If the server didn't report the search_path in response to a reset, the last reported one still applies
+                if (SearchPath is null)
+                {
+                    SearchPath = PostgresParameters.GetValueOrDefault("search_path");
+                    _searchPathChanged = false;
+                }
+
                 // We've read all the prepended response.
                 // Allow cancellation to proceed.
                 ReadingPrependedMessagesMRE.Set();
@@ -2562,6 +2576,10 @@ public sealed partial class NpgsqlConnector
 
             if (_sendResetOnClose)
             {
+                // The reset only gets sent with the next command, so the search_path is unknown until its response has been read
+                if (_searchPathChanged)
+                    SearchPath = null;
+
                 if (PreparedStatementManager.NumPrepared > 0)
                 {
                     // We have prepared statements, so we can't reset the connection state with DISCARD ALL
@@ -2598,6 +2616,10 @@ public sealed partial class NpgsqlConnector
 
         if (_sendResetOnClose)
         {
+            // See comment in Reset
+            if (_searchPathChanged)
+                SearchPath = null;
+
             if (_resetWithoutDeallocateMessage is null)
             {
                 GenerateResetMessage();
@@ -3053,6 +3075,12 @@ public sealed partial class NpgsqlConnector
 
         case "TimeZone":
             Timezone = value;
+            return;
+
+        case "search_path":
+            // The first report comes at startup or in response to a reset; any later one is a change, which the next reset may revert
+            _searchPathChanged = SearchPath is not null;
+            SearchPath = value;
             return;
 
         case "default_transaction_read_only":
