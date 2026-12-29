@@ -48,6 +48,29 @@ public class AuthenticationTests : TestBase
     }
 
     [Test]
+    public async Task Set_Password_on_NpgsqlMultiHostDataSource([Values] bool withTargetSession)
+    {
+        var password = new NpgsqlConnectionStringBuilder(TestUtil.ConnectionString).Password!;
+        var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
+        dataSourceBuilder.ConnectionStringBuilder.Password = "bad";
+        await using var dataSource = dataSourceBuilder.BuildMultiHost();
+        var wrapper = dataSource.WithTargetSession(TargetSessionAttributes.Any);
+
+        if (withTargetSession)
+            wrapper.Password = password;
+        else
+            dataSource.Password = password;
+
+        // Both share the same physical connections, so the password applies to both regardless of where it was set
+        await using var connection1 = await dataSource.OpenConnectionAsync();
+        await using var connection2 = await wrapper.OpenConnectionAsync();
+
+        await using var connection3 = wrapper.CreateConnection();
+        await using var clone = connection3.CloneWith(connection3.ConnectionString);
+        await clone.OpenAsync();
+    }
+
+    [Test]
     public async Task Password_provider([Values]bool async)
     {
         var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
@@ -105,6 +128,31 @@ public class AuthenticationTests : TestBase
         mre.Reset();
         if (mre.WaitOne(TimeSpan.FromSeconds(1)))
             Assert.Fail("Periodic password refresh occurred after disposal of the data source");
+    }
+
+    [Test, Description("The first refresh may take long or hang, so it must be possible to stop waiting for it")]
+    public async Task Periodic_password_provider_cancel_open_during_first_refresh()
+    {
+        var password = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
+        dataSourceBuilder.UsePeriodicPasswordProvider((_, _) => new(password.Task), TimeSpan.FromDays(1), TimeSpan.FromDays(1));
+        await using var dataSource = dataSourceBuilder.Build();
+        await using var connection = dataSource.CreateConnection();
+        using var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+
+        try
+        {
+            // Throws TimeoutException if the token is ignored
+            var openTask = connection.OpenAsync(cancellationTokenSource.Token);
+            Assert.That(() => openTask.WaitAsync(TimeSpan.FromSeconds(30)), Throws.InstanceOf<OperationCanceledException>());
+        }
+        finally
+        {
+            password.SetResult(new NpgsqlConnectionStringBuilder(TestUtil.ConnectionString).Password!);
+        }
+
+        // The refresh itself isn't cancelled
+        await using var connection2 = await dataSource.OpenConnectionAsync();
     }
 
     [Test]
@@ -263,6 +311,35 @@ public class AuthenticationTests : TestBase
                 Directory.Delete(dirToDelete);
             if (previousPassFile is not null)
                 File.Move(previousPassFile, passFile);
+        }
+    }
+
+    [Test, Description("Like in libpq, the database defaults to the user name when looking up the password")]
+    [NonParallelizable] // Sets environment variable
+    public async Task Use_pgpass_without_database()
+    {
+        using var resetPassword = SetEnvironmentVariable("PGPASSWORD", null);
+        var builder = new NpgsqlConnectionStringBuilder(ConnectionString);
+        Assume.That(builder.Database, Is.EqualTo(builder.Username));
+        var passFile = Path.GetTempFileName();
+        File.WriteAllLines(passFile, [
+            $"*:*:other_database:{builder.Username}:bad",
+            $"*:*:{builder.Username}:{builder.Username}:{builder.Password}"
+        ]);
+
+        try
+        {
+            await using var dataSource = CreateDataSource(csb =>
+            {
+                csb.Database = null;
+                csb.Password = null;
+                csb.Passfile = passFile;
+            });
+            await using var conn = await dataSource.OpenConnectionAsync();
+        }
+        finally
+        {
+            File.Delete(passFile);
         }
     }
 
@@ -478,10 +555,15 @@ public class AuthenticationTests : TestBase
     }
 
     [Test, Description("Parameters passed to ProvidePasswordCallback delegate are correct")]
-    public void ProvidePasswordCallback_gets_correct_arguments()
+    public void ProvidePasswordCallback_gets_correct_arguments([Values] bool withDatabase)
     {
         using var _ = CreateTempPool(ConnectionString, out var connString);
         var builder = new NpgsqlConnectionStringBuilder(connString);
+        if (!withDatabase)
+        {
+            Assume.That(builder.Database, Is.EqualTo(builder.Username));
+            builder.Database = null;
+        }
         var goodPassword = builder.Password;
         builder.Password = null;
 
@@ -497,7 +579,7 @@ public class AuthenticationTests : TestBase
             conn.Open();
             Assert.That(receivedHost, Is.EqualTo(builder.Host));
             Assert.That(receivedPort, Is.EqualTo(builder.Port));
-            Assert.That(receivedDatabase, Is.EqualTo(builder.Database));
+            Assert.That(receivedDatabase, Is.EqualTo(builder.Database ?? builder.Username));
             Assert.That(receivedUsername, Is.EqualTo(builder.Username));
         }
 

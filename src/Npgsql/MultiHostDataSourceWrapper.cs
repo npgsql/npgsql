@@ -14,6 +14,11 @@ sealed class MultiHostDataSourceWrapper(NpgsqlMultiHostDataSource wrappedSource,
 
     internal override bool OwnsConnectors => false;
 
+    internal override void SetPassword(string password) => WrappedSource.SetPassword(password);
+
+    internal override ValueTask<string?> GetPassword(bool async, CancellationToken cancellationToken = default)
+        => WrappedSource.GetPassword(async, cancellationToken);
+
     public override void Clear() => WrappedSource.Clear();
 
     static NpgsqlConnectionStringBuilder CloneSettingsForTargetSessionAttributes(
