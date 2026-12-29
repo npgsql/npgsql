@@ -114,6 +114,38 @@ public class DistributedTransactionTests : TestBase
         AssertNumberOfRows(adminConn, table, 0);
     }
 
+    [Test, IssueLink("https://github.com/npgsql/npgsql/issues/6641")]
+    public void Two_connections_with_failed_transaction([Values] bool failFirst)
+    {
+        using var adminConn = OpenConnection();
+        var table = CreateTempTable(adminConn, "name TEXT");
+
+        var dataSource = EnlistOnDataSource;
+
+        using (var conn1 = dataSource.CreateConnection())
+        using (var conn2 = dataSource.CreateConnection())
+        {
+            using var scope = new TransactionScope();
+            conn1.Open();
+            conn2.Open();
+
+            conn1.ExecuteNonQuery($"INSERT INTO {table} (name) VALUES ('test1')");
+            conn2.ExecuteNonQuery($"INSERT INTO {table} (name) VALUES ('test2')");
+            Assert.That(() => (failFirst ? conn1 : conn2).ExecuteNonQuery("SELECT 1/0"),
+                Throws.Exception.TypeOf<PostgresException>());
+
+            scope.Complete();
+            Assert.That(() => scope.Dispose(), Throws.Exception.TypeOf<TransactionAbortedException>());
+        }
+
+        Retry(() =>
+        {
+            AssertNoDistributedIdentifier();
+            AssertNoPreparedTransactions();
+            AssertNumberOfRows(adminConn, table, 0);
+        });
+    }
+
     [Test(Description = "Transaction race, bool distributed")]
     [Explicit("Fails on Appveyor (https://ci.appveyor.com/project/roji/npgsql/build/3.3.0-250)")]
     public void Transaction_race([Values(false, true)] bool distributed)

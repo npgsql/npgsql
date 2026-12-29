@@ -77,6 +77,11 @@ sealed class VolatileResourceManager : ISinglePhaseNotification
 
         try
         {
+            // PostgreSQL doesn't answer PREPARE TRANSACTION with an error when the transaction has already failed: it rolls back and
+            // returns a ROLLBACK command tag. Voting to commit in that case would let the other resource managers commit without us.
+            if (_connector.TransactionStatus == Internal.TransactionStatus.InFailedTransactionBlock)
+                throw new NpgsqlException("The transaction can't be committed, because a command in it failed.");
+
             using (_connector.StartUserAction())
                 _connector.ExecuteInternalCommand($"PREPARE TRANSACTION {QuoteLiteral(_preparedTxName, replicationParser: false)}");
 

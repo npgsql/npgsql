@@ -116,6 +116,46 @@ public class SystemTransactionTests : TestBase
         AssertNumberOfRows(0, tableName);
     }
 
+    [Test, Description("Completes a scope with two resource managers after a command failed, which must abort the scope")]
+    [IssueLink("https://github.com/npgsql/npgsql/issues/6641")]
+    public void Failed_transaction_aborts_scope_with_other_resource_manager([Values] bool closeConnection)
+    {
+        // Without No Reset On Close, closing the connection queues reset commands, which can't run in a failed transaction
+        using var dataSource = CreateDataSource(csb =>
+        {
+            csb.Enlist = true;
+            csb.NoResetOnClose = true;
+        });
+        var tableName = CreateTempTable(dataSource, "name TEXT");
+        var otherResourceManager = new RecordingResourceManager();
+
+        using (var conn = dataSource.CreateConnection())
+        {
+            using var scope = new TransactionScope();
+            conn.Open();
+            // A second resource manager makes System.Transactions use two-phase commit
+            Transaction.Current!.EnlistVolatile(otherResourceManager, EnlistmentOptions.None);
+
+            conn.ExecuteNonQuery($"INSERT INTO {tableName} (name) VALUES ('test')");
+            Assert.That(() => conn.ExecuteNonQuery("SELECT 1/0"), Throws.Exception.TypeOf<PostgresException>());
+            if (closeConnection)
+                conn.Close();
+
+            scope.Complete();
+            Assert.That(() => scope.Dispose(), Throws.Exception.TypeOf<TransactionAbortedException>()
+                .With.InnerException.TypeOf<NpgsqlException>());
+
+            // The connection must be usable afterwards
+            if (closeConnection)
+                conn.Open();
+            Assert.That(conn.ExecuteScalar("SELECT 1"), Is.EqualTo(1));
+        }
+
+        Assert.That(otherResourceManager.Outcome, Is.EqualTo(TransactionStatus.Aborted));
+        AssertNoPreparedTransactions();
+        AssertNumberOfRows(0, tableName);
+    }
+
     [Test]
     public void Two_consecutive_connections()
     {
@@ -460,6 +500,22 @@ public class SystemTransactionTests : TestBase
 
     static void AssertNoDistributedIdentifier()
         => Assert.That(Transaction.Current?.TransactionInformation.DistributedIdentifier ?? Guid.Empty, Is.EqualTo(Guid.Empty), "Distributed identifier found");
+
+    sealed class RecordingResourceManager : IEnlistmentNotification
+    {
+        public TransactionStatus? Outcome { get; private set; }
+
+        public void Prepare(PreparingEnlistment preparingEnlistment) => preparingEnlistment.Prepared();
+        public void Commit(Enlistment enlistment) => Complete(TransactionStatus.Committed, enlistment);
+        public void Rollback(Enlistment enlistment) => Complete(TransactionStatus.Aborted, enlistment);
+        public void InDoubt(Enlistment enlistment) => Complete(TransactionStatus.InDoubt, enlistment);
+
+        void Complete(TransactionStatus outcome, Enlistment enlistment)
+        {
+            Outcome = outcome;
+            enlistment.Done();
+        }
+    }
 
     #endregion Utilities
 
