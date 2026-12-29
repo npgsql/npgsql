@@ -388,8 +388,9 @@ partial class NpgsqlConnector
         if (password is not null)
             return password;
 
-        // PostgreSQL defaults the database to the user name
-        var database = Settings.Database ?? username;
+        // PostgreSQL defaults the database to the user name.
+        // For physical replication it ignores the database, and its own clients look up "replication" in the password file.
+        var database = Settings.Database ?? (Settings.ReplicationMode == ReplicationMode.Physical ? "replication" : username);
 
         if (ProvidePasswordCallback is { } passwordCallback)
         {

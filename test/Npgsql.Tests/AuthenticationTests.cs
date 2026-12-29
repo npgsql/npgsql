@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Npgsql.Properties;
+using Npgsql.Replication;
 using Npgsql.Tests.Support;
 using NUnit.Framework;
 using static Npgsql.Tests.TestUtil;
@@ -48,11 +49,12 @@ public class AuthenticationTests : TestBase
     }
 
     [Test]
-    public async Task Set_Password_on_NpgsqlMultiHostDataSource([Values] bool withTargetSession)
+    public async Task Set_Password_on_NpgsqlMultiHostDataSource([Values] bool withTargetSession, [Values] bool pooling)
     {
         var password = new NpgsqlConnectionStringBuilder(TestUtil.ConnectionString).Password!;
         var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
         dataSourceBuilder.ConnectionStringBuilder.Password = "bad";
+        dataSourceBuilder.ConnectionStringBuilder.Pooling = pooling;
         await using var dataSource = dataSourceBuilder.BuildMultiHost();
         var wrapper = dataSource.WithTargetSession(TargetSessionAttributes.Any);
 
@@ -61,13 +63,40 @@ public class AuthenticationTests : TestBase
         else
             dataSource.Password = password;
 
-        // Both share the same physical connections, so the password applies to both regardless of where it was set
+        // All of them share the same physical connections, so the password applies to all regardless of where it was set
         await using var connection1 = await dataSource.OpenConnectionAsync();
         await using var connection2 = await wrapper.OpenConnectionAsync();
+        await using var connection3 = await dataSource.OpenConnectionAsync(TargetSessionAttributes.PreferStandby);
 
-        await using var connection3 = wrapper.CreateConnection();
-        await using var clone = connection3.CloneWith(connection3.ConnectionString);
-        await clone.OpenAsync();
+        await using var connection4 = wrapper.CreateConnection();
+        await using var clone1 = connection4.CloneWith(connection4.ConnectionString);
+        await clone1.OpenAsync();
+        await using var clone2 = await connection4.CloneWithAsync(connection4.ConnectionString);
+        await clone2.OpenAsync();
+    }
+
+    [Test, Description("Each host has its own data source, and the password must be set on all of them")]
+    public async Task Set_Password_on_NpgsqlMultiHostDataSource_applies_to_all_hosts([Values] bool async)
+    {
+        var password = new NpgsqlConnectionStringBuilder(TestUtil.ConnectionString).Password!;
+        var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
+        var builder = dataSourceBuilder.ConnectionStringBuilder;
+        builder.Host = $"{builder.Host}:{builder.Port},{builder.Host}:{builder.Port}";
+        builder.Password = "bad";
+        builder.MaxPoolSize = 1; // The second connection has to use the other host
+        await using var dataSource = dataSourceBuilder.BuildMultiHost();
+
+        dataSource.Password = password;
+
+        await using var connection1 = dataSource.CreateConnection();
+        await using var connection2 = dataSource.CreateConnection();
+        foreach (var connection in new[] { connection1, connection2 })
+        {
+            if (async)
+                await connection.OpenAsync();
+            else
+                connection.Open();
+        }
     }
 
     [Test]
@@ -131,12 +160,15 @@ public class AuthenticationTests : TestBase
     }
 
     [Test, Description("The first refresh may take long or hang, so it must be possible to stop waiting for it")]
-    public async Task Periodic_password_provider_cancel_open_during_first_refresh()
+    public async Task Periodic_password_provider_cancel_open_during_first_refresh([Values] bool multipleHosts)
     {
         var password = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var dataSourceBuilder = GetPasswordlessDataSourceBuilder();
         dataSourceBuilder.UsePeriodicPasswordProvider((_, _) => new(password.Task), TimeSpan.FromDays(1), TimeSpan.FromDays(1));
-        await using var dataSource = dataSourceBuilder.Build();
+        var builder = dataSourceBuilder.ConnectionStringBuilder;
+        if (multipleHosts)
+            builder.Host = $"{builder.Host}:{builder.Port},{builder.Host}:{builder.Port}"; // Must not move on to the next host
+        await using var dataSource = multipleHosts ? dataSourceBuilder.BuildMultiHost() : dataSourceBuilder.Build();
         await using var connection = dataSource.CreateConnection();
         using var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
 
@@ -336,6 +368,82 @@ public class AuthenticationTests : TestBase
                 csb.Passfile = passFile;
             });
             await using var conn = await dataSource.OpenConnectionAsync();
+        }
+        finally
+        {
+            File.Delete(passFile);
+        }
+    }
+
+    [Test, Description("Like for PostgreSQL's own standbys, the database is 'replication' when looking up the password for physical replication")]
+    [NonParallelizable] // Sets environment variable
+    public async Task Use_pgpass_for_physical_replication_without_database()
+    {
+        using var resetPassword = SetEnvironmentVariable("PGPASSWORD", null);
+        var builder = new NpgsqlConnectionStringBuilder(ConnectionString);
+        var passFile = Path.GetTempFileName();
+        File.WriteAllLines(passFile, [
+            $"*:*:{builder.Username}:{builder.Username}:bad",
+            $"*:*:replication:{builder.Username}:{builder.Password}"
+        ]);
+
+        try
+        {
+            builder.Database = null;
+            builder.Password = null;
+            builder.Passfile = passFile;
+            await using var connection = new PhysicalReplicationConnection(builder.ToString());
+            await connection.Open();
+        }
+        finally
+        {
+            File.Delete(passFile);
+        }
+    }
+
+    [Test, Description("Without a database, an entry for an unrelated database must not be used")]
+    [NonParallelizable] // Sets environment variable
+    public async Task Use_pgpass_without_database_ignores_entry_for_other_database()
+    {
+        using var resetPassword = SetEnvironmentVariable("PGPASSWORD", null);
+        var builder = new NpgsqlConnectionStringBuilder(ConnectionString);
+        var passFile = Path.GetTempFileName();
+        File.WriteAllText(passFile, $"*:*:other_database:{builder.Username}:{builder.Password}");
+
+        try
+        {
+            builder.Database = null;
+            builder.Password = null;
+            builder.Passfile = passFile;
+            await using var dataSource = NpgsqlDataSource.Create(builder);
+            Assert.That(() => dataSource.OpenConnectionAsync(), Throws.Exception.TypeOf<NpgsqlException>()
+                .With.Message.Contains("No password has been provided"));
+        }
+        finally
+        {
+            File.Delete(passFile);
+        }
+    }
+
+    [Test, Description("The user name is only the default, so a specified database takes precedence")]
+    [NonParallelizable] // Sets environment variable
+    public async Task Use_pgpass_with_database_other_than_user_name()
+    {
+        using var resetPassword = SetEnvironmentVariable("PGPASSWORD", null);
+        var builder = new NpgsqlConnectionStringBuilder(ConnectionString);
+        var passFile = Path.GetTempFileName();
+        File.WriteAllLines(passFile, [
+            $"*:*:{builder.Username}:{builder.Username}:bad",
+            $"*:*:template1:{builder.Username}:{builder.Password}"
+        ]);
+
+        try
+        {
+            builder.Database = "template1";
+            builder.Password = null;
+            builder.Passfile = passFile;
+            await using var dataSource = NpgsqlDataSource.Create(builder);
+            await using var connection = await dataSource.OpenConnectionAsync();
         }
         finally
         {
