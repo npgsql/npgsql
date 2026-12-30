@@ -373,6 +373,15 @@ public sealed class NpgsqlMultiHostDataSource : NpgsqlDataSource
     internal override ValueTask<NpgsqlConnector?> OpenNewConnector(NpgsqlConnection conn, NpgsqlTimeout timeout, bool async, CancellationToken cancellationToken)
         => throw new NpgsqlException("Npgsql bug: trying to open a new connector from " + nameof(NpgsqlMultiHostDataSource));
 
+    internal override void SetPassword(string password)
+    {
+        base.SetPassword(password);
+
+        // The connectors get the password from the data source of their host
+        foreach (var pool in _pools)
+            pool.SetPassword(password);
+    }
+
     /// <inheritdoc />
     public override void Clear()
     {

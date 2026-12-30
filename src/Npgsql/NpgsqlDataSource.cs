@@ -362,25 +362,27 @@ public abstract class NpgsqlDataSource : DbDataSource
             if (_passwordProvider is not null || _periodicPasswordProvider is not null)
                 throw new NotSupportedException(NpgsqlStrings.CannotSetBothPasswordProviderAndPassword);
 
-            _password = value;
+            SetPassword(value);
         }
     }
 
-    internal ValueTask<string?> GetPassword(bool async, CancellationToken cancellationToken = default)
+    internal virtual void SetPassword(string password) => _password = password;
+
+    internal virtual ValueTask<string?> GetPassword(bool async, CancellationToken cancellationToken = default)
     {
         if (_passwordProvider is not null)
             return GetPassword(async, cancellationToken);
 
         // A periodic password provider is configured, but the first refresh hasn't completed yet (race condition).
         if (_password is null && _periodicPasswordProvider is not null)
-            return GetInitialPeriodicPassword(async);
+            return GetInitialPeriodicPassword(async, cancellationToken);
 
         return new(_password);
 
-        async ValueTask<string?> GetInitialPeriodicPassword(bool async)
+        async ValueTask<string?> GetInitialPeriodicPassword(bool async, CancellationToken cancellationToken)
         {
             if (async)
-                await _passwordRefreshTask.ConfigureAwait(false);
+                await _passwordRefreshTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             else
                 _passwordRefreshTask.GetAwaiter().GetResult();
             Debug.Assert(_password is not null);

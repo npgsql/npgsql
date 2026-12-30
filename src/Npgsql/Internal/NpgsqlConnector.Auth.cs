@@ -388,12 +388,16 @@ partial class NpgsqlConnector
         if (password is not null)
             return password;
 
+        // PostgreSQL defaults the database to the user name.
+        // For physical replication it ignores the database, and its own clients look up "replication" in the password file.
+        var database = Settings.Database ?? (Settings.ReplicationMode == ReplicationMode.Physical ? "replication" : username);
+
         if (ProvidePasswordCallback is { } passwordCallback)
         {
             try
             {
                 ConnectionLogger.LogTrace($"Taking password from {nameof(ProvidePasswordCallback)} delegate");
-                password = passwordCallback(Host, Port, Settings.Database!, username);
+                password = passwordCallback(Host, Port, database, username);
             }
             catch (Exception e)
             {
@@ -410,7 +414,7 @@ partial class NpgsqlConnector
         if (passFile != null)
         {
             var matchingEntry = new PgPassFile(passFile!)
-                .GetFirstMatchingEntry(Host, Port, Settings.Database!, username);
+                .GetFirstMatchingEntry(Host, Port, database, username);
             if (matchingEntry != null)
             {
                 ConnectionLogger.LogTrace("Taking password from pgpass file");
