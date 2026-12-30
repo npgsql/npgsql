@@ -447,14 +447,27 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
         using var conn = await OpenConnectionAsync();
         var table = await CreateTempTable(conn, "blob BYTEA");
 
-        using var writer = conn.BeginBinaryImport($"COPY {table} (blob) FROM STDIN BINARY");
-        // Big value - triggers use of the direct write optimization
+        // Bigger than the write buffer, so each value is sent in more than one flush
         var data = new byte[conn.Settings.WriteBufferSize + 10];
+        for (var i = 0; i < data.Length; i++)
+            data[i] = (byte)i;
 
-        writer.StartRow();
-        writer.Write(data);
-        writer.StartRow();
-        writer.Write(data);
+        using (var writer = conn.BeginBinaryImport($"COPY {table} (blob) FROM STDIN BINARY"))
+        {
+            writer.StartRow();
+            writer.Write(data);
+            writer.StartRow();
+            writer.Write(data);
+            Assert.That(writer.Complete(), Is.EqualTo(2));
+        }
+
+        using var cmd = new NpgsqlCommand($"SELECT blob FROM {table}", conn);
+        using var reader = await cmd.ExecuteReaderAsync();
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.That(reader.Read());
+            Assert.That(reader.GetFieldValue<byte[]>(0), Is.EqualTo(data));
+        }
     }
 
     [Test, IssueLink("https://github.com/npgsql/npgsql/issues/5330")]
@@ -534,6 +547,7 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
         using var reader = conn.BeginBinaryExport("""
             COPY (values ('foo', 1), ('bar', null), (null, 2)) TO STDOUT BINARY
             """);
+        var rows = new List<(string?, int?)>();
         while(reader.StartRow() != -1)
         {
             string? col1 = null;
@@ -546,7 +560,10 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
                 reader.Skip();
             else
                 col2 = reader.Read<int>();
+            rows.Add((col1, col2));
         }
+
+        Assert.That(rows, Is.EqualTo(new (string?, int?)[] { ("foo", 1), ("bar", null), (null, 2) }));
     }
 
     [Test]
@@ -582,6 +599,7 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
         using var reader = conn.BeginBinaryExport("""
             COPY (values (1, '', ''), (2, null, ''), (3, '', null)) TO STDOUT BINARY
             """);
+        var rows = new List<(int?, string?, string?)>();
         while(reader.StartRow() != -1)
         {
             int? col1 = null;
@@ -601,7 +619,10 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
                 reader.Skip();
             else
                 col3 = reader.Read<string>();
+            rows.Add((col1, col2, col3));
         }
+
+        Assert.That(rows, Is.EqualTo(new (int?, string?, string?)[] { (1, "", ""), (2, null, ""), (3, "", null) }));
     }
 
     [Test]
