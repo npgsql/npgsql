@@ -160,7 +160,7 @@ partial class NpgsqlConnector
             throw new NpgsqlException("[SCRAM] Malformed SCRAMServerFirst message: server nonce doesn't start with client nonce");
 
         var saltBytes = Convert.FromBase64String(firstServerMsg.Salt);
-        var saltedPassword = Hi(passwd.Normalize(NormalizationForm.FormKC), saltBytes, firstServerMsg.Iteration);
+        var saltedPassword = Hi(SaslPrep.Prepare(passwd), saltBytes, firstServerMsg.Iteration);
 
         var clientKey = HMAC(saltedPassword, "Client Key");
         var storedKey = SHA256.HashData(clientKey);
