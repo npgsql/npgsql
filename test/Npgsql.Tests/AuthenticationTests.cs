@@ -47,6 +47,40 @@ public class AuthenticationTests : TestBase
         await using var connection2 = dataSource.OpenConnection();
     }
 
+    [Test, Description("SCRAM passwords must be prepared exactly like PostgreSQL does, or a correct password is rejected")]
+    [TestCase("n\u00ba1", TestName = "Scram_password_compatibility_character")]
+    [TestCase("a\u00a0b", TestName = "Scram_password_non_ASCII_space")]
+    [TestCase("co\u00adop", TestName = "Scram_password_mapped_to_nothing")]
+    [TestCase("I\u2764\ufe0fpg", TestName = "Scram_password_variation_selector")]
+    [TestCase("\u00ad", TestName = "Scram_password_only_mapped_to_nothing")]
+    [TestCase("n\u00ba\U0001f600", TestName = "Scram_password_unassigned_in_Unicode_3_2")]
+    [TestCase("n\u00ba\u0007", TestName = "Scram_password_prohibited_character")]
+    [TestCase("\u05d0\ufb21", TestName = "Scram_password_right_to_left")]
+    [TestCase("\ufb21a", TestName = "Scram_password_mixed_direction")]
+    public async Task Scram_password(string password)
+    {
+        await using var adminDataSource = CreateDataSource();
+        await using var adminConnection = await adminDataSource.OpenConnectionAsync();
+        var role = GetUniqueIdentifier(nameof(Scram_password));
+        await adminConnection.ExecuteNonQueryAsync(
+            $"SET password_encryption = 'scram-sha-256'; CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'");
+        try
+        {
+            await using var dataSource = CreateDataSource(csb =>
+            {
+                csb.Username = role;
+                csb.Password = password;
+                csb.Pooling = false;
+            });
+            await using var connection = await dataSource.OpenConnectionAsync();
+            Assert.That(connection.IsScram || connection.IsScramPlus);
+        }
+        finally
+        {
+            await adminConnection.ExecuteNonQueryAsync($"DROP ROLE \"{role}\"");
+        }
+    }
+
     [Test]
     public async Task Password_provider([Values]bool async)
     {
