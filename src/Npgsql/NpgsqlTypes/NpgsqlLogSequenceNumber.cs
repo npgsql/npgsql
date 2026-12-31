@@ -312,7 +312,7 @@ public readonly struct NpgsqlLogSequenceNumber : IEquatable<NpgsqlLogSequenceNum
     public static NpgsqlLogSequenceNumber operator -(NpgsqlLogSequenceNumber lsn, double nbytes)
         => double.IsNaN(nbytes) || double.IsInfinity(nbytes)
             ? throw new NotFiniteNumberException($"Cannot subtract {nbytes} from {nameof(NpgsqlLogSequenceNumber)}", nbytes)
-            : new NpgsqlLogSequenceNumber(checked((ulong)(lsn._value - nbytes)));
+            : new NpgsqlLogSequenceNumber(AddBytes(lsn._value, -nbytes));
 
     /// <summary>
     /// Add the number of bytes to a <see cref="NpgsqlLogSequenceNumber"/> instance, giving a new
@@ -331,5 +331,31 @@ public readonly struct NpgsqlLogSequenceNumber : IEquatable<NpgsqlLogSequenceNum
     public static NpgsqlLogSequenceNumber operator +(NpgsqlLogSequenceNumber lsn, double nbytes)
         => double.IsNaN(nbytes) || double.IsInfinity(nbytes)
             ? throw new NotFiniteNumberException($"Cannot add {nbytes} to {nameof(NpgsqlLogSequenceNumber)}", nbytes)
-            : new NpgsqlLogSequenceNumber(checked((ulong)(lsn._value + nbytes)));
-}
+            : new NpgsqlLogSequenceNumber(AddBytes(lsn._value, nbytes));
+
+        // Perform the arithmetic on the integral part of nbytes in ulong, so that the LSN
+        // itself is never converted to double (which would lose precision above 2^53).
+        static ulong AddBytes(ulong value, double nbytes)
+            {
+            // 2^64: a magnitude at or above this cannot produce a result in ulong range.
+            if (nbytes >= 18446744073709551616.0 || nbytes <= -18446744073709551616.0)
+                throw new OverflowException();
+    
+            var truncated = Math.Truncate(nbytes);
+            var magnitude = (ulong)Math.Abs(truncated);
+    
+            if (nbytes >= 0)
+                return checked(value + magnitude);
+    
+            // A negative fractional part moves the result below value - magnitude, and
+            // truncating that result towards zero subtracts one more byte.
+            if (truncated != nbytes)
+                magnitude = checked(magnitude + 1);
+
+        // A fractional result between -1 and 0 truncates towards zero.
+        if (truncated != nbytes && value == magnitude - 1)
+            return 0;
+    
+            return checked(value - magnitude);
+        }
+        }

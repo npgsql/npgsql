@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 using NpgsqlTypes;
 using NUnit.Framework;
@@ -90,5 +91,41 @@ public class InternalTypeTests : TestBase
         Assert.That(result2.ToString(), Is.EqualTo("A/B"));
     }
 
-    #endregion NpgsqlLogSequenceNumber / PgLsn
+    [Test]
+        public void NpgsqlLogSequenceNumber_double_arithmetic()
+        {
+            // Above 2^53, converting the LSN to double would lose the low bits.
+            var lsn = new NpgsqlLogSequenceNumber((1ul << 54) + 1);
+            Assert.That(lsn + 1.0, Is.EqualTo(new NpgsqlLogSequenceNumber((1ul << 54) + 2)));
+            Assert.That(lsn - 1.0, Is.EqualTo(new NpgsqlLogSequenceNumber(1ul << 54)));
+            Assert.That(new NpgsqlLogSequenceNumber(ulong.MaxValue) - 1.0,
+                Is.EqualTo(new NpgsqlLogSequenceNumber(ulong.MaxValue - 1)));
+            Assert.That(() => new NpgsqlLogSequenceNumber(ulong.MaxValue) + 1.0, Throws.TypeOf<OverflowException>());
+            Assert.That(() => new NpgsqlLogSequenceNumber(0) - 1.0, Throws.TypeOf<OverflowException>());
+            Assert.That(() => new NpgsqlLogSequenceNumber(0) + 18446744073709551616.0, Throws.TypeOf<OverflowException>());
+
+        // A fractional result between -1 and 0 truncates towards zero.
+        Assert.That(new NpgsqlLogSequenceNumber(1) - 1.75, Is.EqualTo(new NpgsqlLogSequenceNumber(0)));
+        Assert.That(new NpgsqlLogSequenceNumber(1) + -1.75, Is.EqualTo(new NpgsqlLogSequenceNumber(0)));
+        Assert.That(() => new NpgsqlLogSequenceNumber(1) - 2.0, Throws.TypeOf<OverflowException>());
+
+        Assert.That(lsn + 0.0, Is.EqualTo(lsn));
+        Assert.That(lsn + -0.0, Is.EqualTo(lsn));
+        Assert.That(lsn - 0.0, Is.EqualTo(lsn));
+        Assert.That(lsn - -0.0, Is.EqualTo(lsn));
+        var max = new NpgsqlLogSequenceNumber(ulong.MaxValue);
+        Assert.That(max + 0.0, Is.EqualTo(max));
+        Assert.That(max + -0.0, Is.EqualTo(max));
+        Assert.That(max - 0.0, Is.EqualTo(max));
+        Assert.That(max - -0.0, Is.EqualTo(max));
+
+        Assert.That(() => lsn + double.NaN, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn - double.NaN, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn + double.PositiveInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn - double.PositiveInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn + double.NegativeInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn - double.NegativeInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        }
+
+        #endregion NpgsqlLogSequenceNumber / PgLsn
 }
