@@ -351,6 +351,10 @@ public readonly struct NpgsqlLogSequenceNumber : IEquatable<NpgsqlLogSequenceNum
             // truncating that result towards zero subtracts one more byte.
             if (truncated != nbytes)
                 magnitude = checked(magnitude + 1);
+
+        // A fractional result between -1 and 0 truncates towards zero.
+        if (truncated != nbytes && value == magnitude - 1)
+            return 0;
     
             return checked(value - magnitude);
         }
