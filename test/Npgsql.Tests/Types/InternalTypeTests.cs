@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 using NpgsqlTypes;
 using NUnit.Framework;
@@ -90,5 +91,19 @@ public class InternalTypeTests : TestBase
         Assert.That(result2.ToString(), Is.EqualTo("A/B"));
     }
 
-    #endregion NpgsqlLogSequenceNumber / PgLsn
+    [Test]
+        public void NpgsqlLogSequenceNumber_double_arithmetic()
+        {
+            // Above 2^53, converting the LSN to double would lose the low bits.
+            var lsn = new NpgsqlLogSequenceNumber((1ul << 54) + 1);
+            Assert.That(lsn + 1.0, Is.EqualTo(new NpgsqlLogSequenceNumber((1ul << 54) + 2)));
+            Assert.That(lsn - 1.0, Is.EqualTo(new NpgsqlLogSequenceNumber(1ul << 54)));
+            Assert.That(new NpgsqlLogSequenceNumber(ulong.MaxValue) - 1.0,
+                Is.EqualTo(new NpgsqlLogSequenceNumber(ulong.MaxValue - 1)));
+            Assert.That(() => new NpgsqlLogSequenceNumber(ulong.MaxValue) + 1.0, Throws.TypeOf<OverflowException>());
+            Assert.That(() => new NpgsqlLogSequenceNumber(0) - 1.0, Throws.TypeOf<OverflowException>());
+            Assert.That(() => new NpgsqlLogSequenceNumber(0) + 18446744073709551616.0, Throws.TypeOf<OverflowException>());
+        }
+
+        #endregion NpgsqlLogSequenceNumber / PgLsn
 }
