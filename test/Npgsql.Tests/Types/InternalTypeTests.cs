@@ -103,6 +103,28 @@ public class InternalTypeTests : TestBase
             Assert.That(() => new NpgsqlLogSequenceNumber(ulong.MaxValue) + 1.0, Throws.TypeOf<OverflowException>());
             Assert.That(() => new NpgsqlLogSequenceNumber(0) - 1.0, Throws.TypeOf<OverflowException>());
             Assert.That(() => new NpgsqlLogSequenceNumber(0) + 18446744073709551616.0, Throws.TypeOf<OverflowException>());
+
+        // A fractional result between -1 and 0 truncates towards zero.
+        Assert.That(new NpgsqlLogSequenceNumber(1) - 1.75, Is.EqualTo(new NpgsqlLogSequenceNumber(0)));
+        Assert.That(new NpgsqlLogSequenceNumber(1) + -1.75, Is.EqualTo(new NpgsqlLogSequenceNumber(0)));
+        Assert.That(() => new NpgsqlLogSequenceNumber(1) - 2.0, Throws.TypeOf<OverflowException>());
+
+        Assert.That(lsn + 0.0, Is.EqualTo(lsn));
+        Assert.That(lsn + -0.0, Is.EqualTo(lsn));
+        Assert.That(lsn - 0.0, Is.EqualTo(lsn));
+        Assert.That(lsn - -0.0, Is.EqualTo(lsn));
+        var max = new NpgsqlLogSequenceNumber(ulong.MaxValue);
+        Assert.That(max + 0.0, Is.EqualTo(max));
+        Assert.That(max + -0.0, Is.EqualTo(max));
+        Assert.That(max - 0.0, Is.EqualTo(max));
+        Assert.That(max - -0.0, Is.EqualTo(max));
+
+        Assert.That(() => lsn + double.NaN, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn - double.NaN, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn + double.PositiveInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn - double.PositiveInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn + double.NegativeInfinity, Throws.TypeOf<NotFiniteNumberException>());
+        Assert.That(() => lsn - double.NegativeInfinity, Throws.TypeOf<NotFiniteNumberException>());
         }
 
         #endregion NpgsqlLogSequenceNumber / PgLsn
